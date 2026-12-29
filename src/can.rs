@@ -1,0 +1,98 @@
+use can_handler::{ExtFilter, NerCan, StdFilter};
+use cangen::{CanMessage, Msg, ToCanFrame};
+use core::fmt::Debug;
+use defmt::{debug, warn};
+use embassy_stm32::can::{CanRx, CanTx, Frame};
+use embassy_stm32::{Peri, bind_interrupts, can, peripherals};
+use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_time::{Duration, Instant, Ticker};
+use core::cell::Cell;
+use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+
+use crate::statemachine;
+use crate::statemachine::EventframeState;
+use crate::statemachine::EVENT_QUEUE;
+
+bind_interrupts!(struct IrqsCan {
+    FDCAN2_IT0 => can::IT0InterruptHandler<peripherals::FDCAN2>;
+    FDCAN2_IT1 => can::IT1InterruptHandler<peripherals::FDCAN2>;
+});
+
+/// Capacity of each CAN channel, in `Frame`s.
+pub const CHANNEL_SIZE: usize = 256;
+
+/// Frames received off the bus, waiting to be parsed by the rest of the program.
+pub static INCOMING: Channel<ThreadModeRawMutex, Frame, CHANNEL_SIZE> = Channel::new();
+/// Frames queued by the program, waiting to go out on the bus.
+pub static OUTGOING: Channel<ThreadModeRawMutex, Frame, CHANNEL_SIZE> = Channel::new();
+
+pub static CURRENT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32, Instant)>>> = Mutex::new(Cell::new(None));
+pub static LIMIT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32)>>> = Mutex::new(Cell::new(None));
+
+/// Peripherals the CAN bus is wired to.
+pub struct CanPins {
+    pub can: Peri<'static, peripherals::FDCAN2>,
+    pub rx: Peri<'static, peripherals::PB5>,
+    pub tx: Peri<'static, peripherals::PB6>,
+}
+pub fn init(pins: CanPins) -> (CanTx<'static>, CanRx<'static>) {
+    let configurator = can::CanConfigurator::new(pins.can, pins.rx, pins.tx, IrqsCan);
+
+    let can = NerCan::init(configurator)
+        .with_standard_filters(&[
+            StdFilter {
+                slot: can::filter::StandardFilterSlot::_0,
+                id1: cangen::ControlCurrent::ID,
+                id2: None,
+            },
+            StdFilter {
+                slot: can::filter::StandardFilterSlot::_1,
+                id1: cangen::Limits::ID,
+                id2: None,
+            },
+            StdFilter {
+                slot: can::filter::StandardFilterSlot::_2,
+                id1: cangen::DriveEnable::ID,
+                id2: None,
+            },
+        ]);
+    let (tx, rx, _props) = can.start();
+
+    (tx, rx)
+}
+
+#[embassy_executor::task]
+pub async fn can_inbox_task() -> ! {
+    let boot_time: Instant = Instant::now();
+
+    loop {
+        let frame = INCOMING.receive().await;
+        match Msg::decode(&frame) {
+            Some(Msg::DriveEnable(m)) => {
+                if m.drive_enable() == 1 {
+                    EVENT_QUEUE.send(EventframeState::CommsUp).await;
+                }
+            }
+            Some(Msg::ControlCurrent(m)) => {
+                let iq: f32 = m.q_current();
+                let id: f32 = m.d_current();
+                CURRENT_CMD.lock(|c|
+                     c.set(Some((iq, id, Instant::now()))));
+            }
+            Some(Msg::Limits(m)) => {
+                let dcl: f32 = m.dcl();
+                let ccl: f32 = m.ccl();
+                LIMIT_CMD.lock(|c| 
+                    c.set(Some((dcl, ccl))));
+                warn!("Limits Changed!!!\nDCL: {} A\nCCL: {} A", dcl, ccl)
+            }
+            Some(_) => {
+                warn!("Unknown ID. Somthing is wrong with the filters. ");
+            }
+            None => {
+                warn!("Did not receive CAN Frame.");
+            }
+        };
+    }
+}

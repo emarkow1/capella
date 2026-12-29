@@ -3,6 +3,10 @@
 
 mod dfsdm;
 mod fmt;
+mod can;
+mod statemachine;
+use crate::statemachine::*;
+mod foc;
 
 use core::sync;
 
@@ -12,13 +16,16 @@ use panic_halt as _;
 use {defmt_rtt as _, panic_probe as _};
 
 use embassy_executor::Spawner;
-use embassy_stm32::gpio::{Level, Output, Speed, OutputType};
+use embassy_executor::Executor;
+use embassy_stm32::{gpio::{Level, Output, OutputType, Speed}, wdg::IndependentWatchdog};
 use embassy_stm32::{Config, bind_interrupts, dma, pac, peripherals, rcc};
+use embassy_stm32::peripherals::IWDG1;
 use embassy_stm32::time::{hz, khz};
-use embassy_stm32::timer::complementary_pwm::{ComplementaryPwm, ComplementaryPwmPin};
+use embassy_stm32::timer::complementary_pwm::{ComplementaryPwm, ComplementaryPwmPin, IdlePolarity, Ossi, Ossr};
 use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::timer::low_level::{CountingMode, Timer};
+use embassy_stm32::timer::low_level::{CountingMode};
+use embassy_time::Timer;
 use fmt::{info, unwrap, warn};
 
 use embassy_stm32::adc::{Adc, AdcChannel as _, AnyAdcChannel, SampleTime};
@@ -34,12 +41,6 @@ static mut DMA_BUF: [u16; 3] = [0; 3];
 // Check the clock against the modulator's datasheet.
 const SDFM_CLOCK: Hertz = Hertz(20_000_000);
 const SDFM_OVERSAMPLING: u32 = 64;
-
-// ADC counts at zero signal. Nominal mid-scale of the 16-bit ADC, assuming the front end
-// biases each signal to VREF+ / 2. Replace with measured values.
-const COS_OFFSET: f32 = 32768.0;
-const SIN_OFFSET: f32 = 32768.0;
-const EXC_OFFSET: f32 = 32768.0;
 
 bind_interrupts!(struct Irqs {
     DFSDM1_FLT0 => dfsdm::InterruptHandler;
@@ -100,6 +101,35 @@ async fn main(_spawner: Spawner) {
         khz(20),
         CountingMode::CenterAlignedUpInterrupts
     );
+    
+    // Idle level low for both CHx and CHxN. This is the reset default, but be explicit.
+    pac::TIM1.cr2().modify(|w| {
+        for ch in 0..3 {
+            w.set_ois(ch, false);
+            w.set_oisn(ch, false);
+        }
+    });
+    // Keep driving the pins at their idle level when MOE = 0, instead of releasing them.
+    pwm.set_off_state_selection_idle(Ossi::IDLE_LEVEL);
+
+    // The HAL's new() already set MOE, so turn the outputs off before enabling channels.
+    pwm.set_master_output_enable(false);
+    for ch in [Channel::Ch1, Channel::Ch2, Channel::Ch3] {
+        pwm.enable(ch);
+    }
+    // To set all outputs low in other circumstances
+    // pwm.set_master_output_enable(false); // all six outputs low
+    // pwm.set_master_output_enable(true);  // resume PWM
+
+    // For just one phase
+    // pwm.set_off_state_selection_run(Ossr::IDLE_LEVEL); // once, at setup
+    // // Phase A: both low
+    // pwm.set_duty(Channel::Ch1, 0);
+    // pac::TIM1.ccer().modify(|w| w.set_ccne(0, false));
+
+    // // Phase A: resume
+    // pac::TIM1.ccer().modify(|w| w.set_ccne(0, true));
+    info!("PWM configured!");
 
     // Set up SDFM (DFSDM) phase and DC current sensing
     let mut currents = unwrap!(dfsdm::InverterCurrents::new(
@@ -113,6 +143,7 @@ async fn main(_spawner: Spawner) {
         SDFM_CLOCK,
         SDFM_OVERSAMPLING,
     ));
+    info!("DFSDM pins configured!");
 
     // Set up resolver excitation and reading
     let mut adc = Adc::new(p.ADC1);
@@ -138,7 +169,7 @@ async fn main(_spawner: Spawner) {
     tim8_control.enable();
     tim8_control.set_duty_cycle_fraction(1, 2);
     
-    info!("Resolver Pins Configured");
+    info!("Resolver pins configured!");
 
     let mut debug_led = Output::new(p.PE15, Level::High, Speed::Low);
 
@@ -148,44 +179,39 @@ async fn main(_spawner: Spawner) {
     pwm.set_duty(Channel::Ch4, lead);
     pwm.set_mms2(pac::timer::vals::Mms2::COMPARE_OC4);
     sync_tim1_tim8(0);
+    info!("Excitation timer configured and synchronized!");
 
-    loop {
-        // Sample phase currents and DC current.
-        match currents.read().await {
-            Ok([_a, _b, _c, _dc]) => {
-                // Do FOC
-                adc.read(
-                    dma.reborrow(),
-                    Irqs,
-                    [
-                        (&mut cosine, SampleTime::CYCLES32_5),
-                        (&mut sine, SampleTime::CYCLES32_5),
-                        (&mut excitation, SampleTime::CYCLES32_5),
-                    ]
-                    .into_iter(),
-                    &mut readings,
-                ).await;
+    let (can_tx_half, can_rx_half) = can::init(can::CanPins {
+    can: p.FDCAN2,
+    rx: p.PB5,
+    tx: p.PB6,
+    });
+    _spawner.spawn(
+        can_handler::can_tx(
+            can_tx_half,
+            can::OUTGOING.dyn_receiver(),
+            can::OUTGOING.dyn_sender(),
+        )
+        .expect("Failed to spawn ner_can::can_tx()."),
+    );
+    _spawner.spawn(
+        can_handler::can_rx(can_rx_half, can::INCOMING.dyn_sender())
+            .expect("Failed to spawn ner_can::can_rx()."),
+    );
+    info!("CAN Configured!");
 
-                let [cos, sin, exc] = readings;
-                let theta = resolver_angle(sin, cos, exc);
-            }
-            Err(dfsdm::Overrun) => warn!("Missed a current sample"),
-        }
-    }
-}
+    // Configure Watchdog
+    // This should probably be the last thing we do
+    let mut watchdog = IndependentWatchdog::new(p.IWDG1, 20_000_000);
+    watchdog.unleash();
+    _spawner.spawn(watchdog_task(watchdog).unwrap());
+    info!("Independent watchdog configured!");
 
-/// Electrical angle of the resolver in radians, from -pi to pi, from raw ADC counts.
-fn resolver_angle(sin: u16, cos: u16, exc: u16) -> f32 {
-    let s = f32::from(sin) - SIN_OFFSET;
-    let c = f32::from(cos) - COS_OFFSET;
+    // State Machine takes over
+    _spawner.spawn(state_machine_task().unwrap());
+    _spawner.spawn(can::can_inbox_task().unwrap());
 
-    // Sine and cosine are both modulated by the excitation, so its negative half-cycle
-    // flips both signs and would put the angle off by pi.
-    if f32::from(exc) < EXC_OFFSET {
-        libm::atan2f(-s, -c)
-    } else {
-        libm::atan2f(s, c)
-    }
+    foc::Foc {pwm, currents, adc, dma, cosine, sine, excitation}.run().await
 }
 
 fn sync_tim1_tim8(tim8_phase: u16) {
@@ -197,7 +223,7 @@ fn sync_tim1_tim8(tim8_phase: u16) {
 
     // Center aligned period is 2 * ARR, edge-aligned is ARR + 1
     // Make both periods exactly equal
-    let tim8_period = u32::from(tim8.arr().read()) + 1;
+    let tim8_period = u32::from(tim8.arr().read().arr()) + 1;
     defmt::assert!(tim8_period % 2 == 0);
     tim1.arr().write(|w| w.set_arr((tim8_period / 2) as u16));
 
@@ -212,4 +238,12 @@ fn sync_tim1_tim8(tim8_phase: u16) {
     tim8.smcr().modify(|w| w.set_sms(Sms::TRIGGER_MODE));
 
     tim1.cr1().modify(|w| w.set_cen(true));
+}
+
+#[embassy_executor::task]
+async fn watchdog_task(mut watchdog: IndependentWatchdog<'static, IWDG1>) {
+    loop {
+        Timer::after_secs(1).await;
+        watchdog.pet();
+    };
 }
