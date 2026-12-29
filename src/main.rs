@@ -129,6 +129,8 @@ async fn main(_spawner: Spawner) {
 
     // // Phase A: resume
     // pac::TIM1.ccer().modify(|w| w.set_ccne(0, true));
+    let pwm_max_duty = pwm.get_max_duty() as u16;
+    pwm.set_dead_time(pwm_max_duty/100); // 1% of max duty cycle, 50us * 1% = 500ns
     info!("PWM configured!");
 
     // Set up SDFM (DFSDM) phase and DC current sensing

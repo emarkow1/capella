@@ -121,6 +121,15 @@ impl<'d> InverterCurrents<'d> {
     /// CKOUT is `ckout` or the nearest achievable frequency below it. Data is
     /// sampled on its rising edge. A conversion takes `3 * fosr + 3` CKOUT cycles,
     /// which must be shorter than the trigger period.
+    /// 
+    /// AMC1304M25 input that would give an all-ones bitstream. Its linear range is ±250 mV.
+    const MODULATOR_FULL_SCALE_V: f32 = 0.3125;
+    const SHUNT_OHMS: f32 = 400e-6;
+
+    /// Amps per count of a sample.
+    pub fn amps_per_count(&self) -> f32 {
+        Self::MODULATOR_FULL_SCALE_V / (Self::SHUNT_OHMS * self.full_scale() as f32)
+    }
     pub fn new(
         rcc: &Peri<'_, RCC>,
         ckout_pin: Peri<'d, PD3>,
