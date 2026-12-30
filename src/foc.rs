@@ -13,7 +13,9 @@ use embassy_stm32::peripherals::{ADC1, DMA1_CH1, TIM1};
 use embassy_stm32::{dma, Peri};
 use embassy_sync::pipe::DynamicReadFuture;
 use embassy_stm32::timer::complementary_pwm::ComplementaryPwm;
-use embassy_time::Duration;
+use embassy_time::{Duration, Instant};
+use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use core::cell::Cell;
 use embassy_stm32::timer::Channel;
 
 use libm::{sqrtf, cosf, sinf};
@@ -21,11 +23,24 @@ use libm::{sqrtf, cosf, sinf};
 pub static ARMED: AtomicBool = AtomicBool::new(false);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(100); //adjust timing as necessary
 
+/// Latest DC bus voltage in volts and when it was measured, from the gate driver SPI task.
+/// The outputs stay off while it is missing, stale or below VDC_MIN.
+pub static VDC: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, Instant)>>> = Mutex::new(Cell::new(None));
+const VDC_TIMEOUT: Duration = Duration::from_millis(10); // placeholder, a few SPI polling periods
+const VDC_MIN: f32 = 10.0; // placeholder
+
 // ADC counts at zero signal. Nominal mid-scale of the 16-bit ADC, assuming the front end
 // biases each signal to VREF+ / 2. Replace with measured values.
 const COS_OFFSET: f32 = 32768.0;
 const SIN_OFFSET: f32 = 32768.0;
 const EXC_OFFSET: f32 = 32768.0;
+
+// VDC constants
+const VDC_OFFSET: f32 = 0.0;
+const VDC_PER_COUNT: f32 = 201.02; //Todo: maybe fix this once I get around to hardware stuff
+
+const ADC_FULL_COUNT: f32 = 65535.0;
+
 
 const DT: f32 = 50e-6; //for 20kHz, might downgrade to 16 or smth
 
@@ -37,11 +52,12 @@ pub struct Foc<'d> {
     pub cosine: AnyAdcChannel<'d, ADC1>,
     pub sine: AnyAdcChannel<'d, ADC1>,
     pub excitation: AnyAdcChannel<'d, ADC1>,
+    pub vdc_adc: AnyAdcChannel<'d, ADC1>,
 }
 
 impl Foc<'_> {
     pub async fn run(mut self) -> ! {
-        let mut readings = [0u16; 3];
+        let mut readings = [0u16; 4];
 
         let root2_3: f32 = sqrtf(2.0/3.0);
         let pi_32 = core::f32::consts::PI;
@@ -60,16 +76,8 @@ impl Foc<'_> {
             let command = CURRENT_CMD.lock(|c| c.get())
             .filter(|(_,_,at)| at.elapsed() < COMMAND_TIMEOUT);
 
-            // Check that the inverter is armed
-            let (true, Some((iq_ref, id_ref, _))) = (
-                ARMED.load(Ordering::Acquire), command)
-            else {
-                self.pwm.set_master_output_enable(false);
-                // reset PI integrators
-                q_accumulator = 0.0;
-                d_accumulator = 0.0;
-                continue
-            };
+            let bus = VDC.lock(|v| v.get())
+            .filter(|(v, at)| *v >= VDC_MIN && at.elapsed() < VDC_TIMEOUT);
 
             // Check that the currents actually got sampled
             let Ok([a, b, c, dc]) = sample else {
@@ -82,12 +90,26 @@ impl Foc<'_> {
                     (&mut self.cosine,      SampleTime::CYCLES32_5),
                     (&mut self.sine,        SampleTime::CYCLES32_5),
                     (&mut self.excitation,  SampleTime::CYCLES32_5),
+                    (&mut self.vdc_adc,     SampleTime::CYCLES32_5),
 
                 ].into_iter(),
                 &mut readings,
             ).await;
 
-            let [cos, sin, exc] = readings;
+            let [cos, sin, exc, vdc_raw] = readings;
+            let vdc = f32::from(vdc_raw)/ADC_FULL_COUNT * VDC_PER_COUNT;
+
+            // Check that the inverter is armed, with a fresh command and bus voltage
+            let (true, Some((iq_ref, id_ref, _)), Some((vdc, _))) = (
+                ARMED.load(Ordering::Acquire), command, bus)
+            else {
+                self.pwm.set_master_output_enable(false);
+                // reset PI integrators
+                q_accumulator = 0.0;
+                d_accumulator = 0.0;
+                continue
+            };
+
             let theta = resolver_angle(sin, cos, exc);
             
             let [ia_meas, ib_meas, ic_meas] = [a, b, c].map(|x| x as f32 * scale);
@@ -152,4 +174,9 @@ fn svpwm(v: [f32; 3], vdc: f32) -> [f32; 3] {
     let min = v[0].min(v[1]).min(v[2]);
     let mid = 0.5 * (max + min);
     v.map(|x| (0.5 + (x - mid) / vdc).clamp(0.0, 1.0))
+}
+
+fn get_dc_volts(vdc: u16) -> f32 {
+    let v = f32::from(vdc) - VDC_OFFSET;
+    v 
 }

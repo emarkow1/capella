@@ -21,6 +21,9 @@ libm = "0.2.16"
 
 can-handler = { git = "https://github.com/Northeastern-Electric-Racing/firmware-rs.git", branch = "develop", default-features = false }
 cangen = { git = "https://github.com/Northeastern-Electric-Racing/firmware-rs.git", branch = "capella-testing" } 
+embassy-embedded-hal = "0.6.0"
+static_cell = "2.1.1"
+embedded-hal-async = "1.0.0"
 
 [[bin]]
 name = "capella"

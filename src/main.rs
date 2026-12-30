@@ -7,6 +7,7 @@ mod can;
 mod statemachine;
 use crate::statemachine::*;
 mod foc;
+mod gate_driver;
 
 use core::sync;
 
@@ -17,7 +18,7 @@ use {defmt_rtt as _, panic_probe as _};
 
 use embassy_executor::Spawner;
 use embassy_executor::Executor;
-use embassy_stm32::{gpio::{Level, Output, OutputType, Speed}, wdg::IndependentWatchdog};
+use embassy_stm32::{gpio::{self, Level, Output, OutputType, Speed}, pac::spi, time::mhz, wdg::IndependentWatchdog};
 use embassy_stm32::{Config, bind_interrupts, dma, pac, peripherals, rcc};
 use embassy_stm32::peripherals::IWDG1;
 use embassy_stm32::time::{hz, khz};
@@ -30,6 +31,13 @@ use fmt::{info, unwrap, warn};
 
 use embassy_stm32::adc::{Adc, AdcChannel as _, AnyAdcChannel, SampleTime};
 use embassy_stm32::timer::Channel;
+
+use embassy_sync::blocking_mutex::{raw::NoopRawMutex, NoopMutex};
+use embassy_embedded_hal::shared_bus::asynch::spi::{SpiDevice, SpiDeviceWithConfig};
+use embassy_sync::mutex::Mutex;
+use static_cell::StaticCell;
+use embassy_stm32::mode::Async;
+use embassy_stm32::spi::{Config as SpiConfig, Spi};
 
 use libm;
 
@@ -48,7 +56,11 @@ bind_interrupts!(struct Irqs {
     DFSDM1_FLT2 => dfsdm::InterruptHandler;
     DFSDM1_FLT3 => dfsdm::InterruptHandler;
     DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
+    DMA1_STREAM2 => dma::InterruptHandler<peripherals::DMA1_CH2>;
+    DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
 });
+
+static SPI_BUS: StaticCell<gate_driver::SpiBus> = StaticCell::new(); //
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -93,7 +105,7 @@ async fn main(_spawner: Spawner) {
         Some(PwmPin::new(p.PE9, OutputType::PushPull)), // CHA_P
         Some(ComplementaryPwmPin::new(p.PE8, OutputType::PushPull)), // CHA_N
         Some(PwmPin::new(p.PE11, OutputType::PushPull)), // CHB_P
-        Some(ComplementaryPwmPin::new(p.PE10, OutputType::PushPull)), // CHB_N
+        Some(ComplementaryPwmPin::new(p.PB14, OutputType::PushPull)), // CHB_N
         Some(PwmPin::new(p.PE13, OutputType::PushPull)), // CHC_P
         Some(ComplementaryPwmPin::new(p.PE12, OutputType::PushPull)), // CHC_N
         None,
@@ -140,7 +152,7 @@ async fn main(_spawner: Spawner) {
         p.PD6, // Phase A, DATIN1
         p.PE7, // Phase B, DATIN2
         p.PE4, // Phase C, DATIN3
-        p.PC0, // DC, DATIN4
+        p.PE10, // DC, DATIN4
         Irqs,
         SDFM_CLOCK,
         SDFM_OVERSAMPLING,
@@ -148,16 +160,17 @@ async fn main(_spawner: Spawner) {
     info!("DFSDM pins configured!");
 
     // Set up resolver excitation and reading
-    let mut adc = Adc::new(p.ADC1);
-    let mut readings = [0u16; 3];
+    let adc = Adc::new(p.ADC1);
+    let readings = [0u16; 3];
 
-    let mut dma = p.DMA1_CH1;
+    let dma = p.DMA1_CH1;
     // let mut vrefint = adc.enable_vrefint().degrade_adc();
-    let mut cosine: AnyAdcChannel<peripherals::ADC1> = p.PA6.degrade_adc();
-    let mut sine: AnyAdcChannel<peripherals::ADC1> = p.PB1.degrade_adc();
-    let mut excitation: AnyAdcChannel<peripherals::ADC1> = p.PB0.degrade_adc();
+    let cosine: AnyAdcChannel<peripherals::ADC1> = p.PA6.degrade_adc();
+    let sine: AnyAdcChannel<peripherals::ADC1> = p.PB1.degrade_adc();
+    let excitation: AnyAdcChannel<peripherals::ADC1> = p.PB0.degrade_adc();
+    let vdc_adc: AnyAdcChannel<peripherals::ADC1>= p.PC0.degrade_adc();
 
-    let mut resolver_pwm = PwmPin::new(p.PC6, OutputType::PushPull);
+    let resolver_pwm = PwmPin::new(p.PC6, OutputType::PushPull);
     let mut tim8 = SimplePwm::new(
         p.TIM8, 
         Some(resolver_pwm), 
@@ -182,6 +195,28 @@ async fn main(_spawner: Spawner) {
     pwm.set_mms2(pac::timer::vals::Mms2::COMPARE_OC4);
     sync_tim1_tim8(0);
     info!("Excitation timer configured and synchronized!");
+
+    // Set up SPI pins for gate drivers
+    let mut spi_config = SpiConfig::default();
+    spi_config.mode = embassy_stm32::spi::MODE_1; // the default, mode 0, is wrong for this chip
+    spi_config.frequency = mhz(1);
+    let gd_spi = Spi::new(p.SPI1, p.PA5, p.PD7, p.PB4, p.DMA1_CH2, p.DMA1_CH3, Irqs, spi_config);
+    let spi_bus = SPI_BUS.init(Mutex::new(gd_spi));
+    
+    let gd_cs1 = Output::new(p.PA0, Level::High, Speed::VeryHigh);
+    let gd_cs2 = Output::new(p.PA3, Level::High, Speed::VeryHigh);
+    let gd_cs3 = Output::new(p.PA4, Level::High, Speed::VeryHigh);
+    let gd_cs4 = Output::new(p.PB2, Level::High, Speed::VeryHigh);
+    let gd_cs5 = Output::new(p.PC13, Level::High, Speed::VeryHigh);
+    let gd_cs6 = Output::new(p.PE5, Level::High, Speed::VeryHigh);
+
+    let gate_driver1 = SpiDevice::new(spi_bus, gd_cs1);
+    let gate_driver2 = SpiDevice::new(spi_bus, gd_cs2);
+    let gate_driver3 = SpiDevice::new(spi_bus, gd_cs3);
+    let gate_driver4 = SpiDevice::new(spi_bus, gd_cs4);
+    let gate_driver5 = SpiDevice::new(spi_bus, gd_cs5);
+    let gate_driver6 = SpiDevice::new(spi_bus, gd_cs6);
+
 
     let (can_tx_half, can_rx_half) = can::init(can::CanPins {
     can: p.FDCAN2,
@@ -213,7 +248,7 @@ async fn main(_spawner: Spawner) {
     _spawner.spawn(state_machine_task().unwrap());
     _spawner.spawn(can::can_inbox_task().unwrap());
 
-    foc::Foc {pwm, currents, adc, dma, cosine, sine, excitation}.run().await
+    foc::Foc {pwm, currents, adc, dma, cosine, sine, excitation, vdc_adc}.run().await
 }
 
 fn sync_tim1_tim8(tim8_phase: u16) {

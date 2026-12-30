@@ -1,0 +1,220 @@
+use embassy_stm32::{gpio::Output, mode::Async, spi::{Spi, mode::Master}};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
+use embassy_embedded_hal::shared_bus::asynch::spi::{SpiDevice, SpiDeviceWithConfig};
+use embedded_hal_async::spi::SpiDevice as _;
+use defmt::*;
+use libm::logf;
+
+pub type SpiBus = Mutex<NoopRawMutex, Spi<'static, Async, Master>>;
+pub type GateDriver = SpiDevice<'static, NoopRawMutex, Spi<'static, Async, Master>, Output<'static>>;
+
+
+// UCC5870 max SPI frequency: 4 MHz
+// All devices respond to CA = 0x0 or 0xF when configured in independent slave mode
+
+const GD_ADC_SCALE:f32 = 3.519e-3;
+const PHASE_VOLTAGE_SCALE:f32 =  201.02;
+
+#[repr(u16)]
+enum GDMsgType {
+    DrvEn =     0xF009,     // Driver output enable
+    DrvDis =    0xF00A,     // Driver output disable
+    RDData =    0xF100,     // Read data from register address RA[4:0]
+    CfgIn =     0xF222,     // Enter configuration state
+    Nop =       0xF542,     // No operation
+    SwReset =   0xF708,     // Software reset (reinitialize the configurable registers)
+    Wrh =       0xFA00,     // Write D[15:8] to register RA[4:0]
+    Wrl =       0xFB00,     // Write D[7:0] to register RA[4:0]
+    Wra =       0xFC00,     // Write register address RA[4:0]
+    WrCa =      0xFDA0,     // Write chip address CA[3:0]
+}
+
+// Register addresses
+const CFG1: u8 = 0x0; // Configuration register 1: Primary side device configuration. VCC1 UVLO and OVLO, IO deglitch timer, Over temperature, nFLT2 pin function, and dead time setting.
+const CFG2: u8 = 0x1; // Configuration register 2: nFLT1,2 pin function setting.
+const CFG3: u8 = 0x2; // Configuration register 3: Gate driver output fault reaction setting
+const CFG4: u8 = 0x3; // Configuration register 4: Protection and monitoring function setting. Enabling or disabling of the functions.
+const CFG5: u8 = 0x4; // Configuration register 5: Protection and monitoring function setting. Enabling or disabling of the functions. Threshold setting.
+const CFG6: u8 = 0x5; // Configuration Registers 6: Protection and monitoring function setting. Enabling or disabling of the functions. Threshold and timer setting.
+const CFG7: u8 = 0x6; // Configuration Registers 7: Protection and monitoring function setting. Enabling or disabling of the functions. Threshold and timer setting.
+const CFG8: u8 = 0x7; // Configuration register 8: Protection and monitoring function setting. Enabling or disabling of the functions. Threshold and timer setting.
+const CFG9: u8 = 0x8; // Configuration register 9: nFLT1,2 pin function setting.
+const CFG10: u8 = 0x9; // Configuration register 10: Gate driver output fault reaction setting.
+const CFG11: u8 = 0xA; // Configuration register 11: Gate driver output fault reaction setting
+const ADCDATA1: u8 = 0xB; // ADC data register 1: Digital representation of sampled AI1 voltage
+const ADCDATA2: u8 = 0xC; // ADC data register 2: Digital representation of sampled AI2 voltage
+const ADCDATA3: u8 = 0xD; // ADC data register 3: Digital representation of sampled AI3 voltage
+const ADCDATA4: u8 = 0xE; // ADC data register 4: Digital representation of sampled AI4 voltage
+const ADCDATA5: u8 = 0xF; // ADC data register 5: Digital representation of sampled AI5 voltage
+const ADCDATA6: u8 = 0x10; // ADC data register 6: Digital representation of sampled AI6 voltage
+const ADCDATA7: u8 = 0x11; // ADC data register 7: Digital representation of sampled internal die temperature
+const ADCDATA8: u8 = 0x12; // ADC data register 8: Digital representation of sampled divided OUTH voltage for VGTH monitor
+const CRCDATA: u8 = 0x13; // SPI CRC Data Register
+const SPITEST: u8 = 0x14; // SPI read/write test Register
+const GDADDRESS: u8 = 0x15; // Driver address register
+const STATUS1: u8 = 0x16; // Status register 1: Fault status.
+const STATUS2: u8 = 0x17; // Status register 2: Fault and pin status. 
+const STATUS3: u8 = 0x18; // Status register 3: Fault status.
+const STATUS4: u8 = 0x19; // Status register 4: Fault status.
+const STATUS5: u8 = 0x1A; // Status register 5: Fault status.
+const CONTROL1: u8 = 0x1B; // Control register 1: Diagnostic commands.
+const CONTROL2: u8 = 0x1C; // Control register 2: Diagnostic commands.
+const ADCCFG: u8 = 0x1D; // ADC setting
+const DOUTCFG: u8 = 0x1E; // DOUT function setting
+
+
+#[embassy_executor::task]
+pub async fn gate_driver_spi_task(mut gd: [GateDriver; 6]) -> ! {
+    // First configure gate drivers
+    configure_gate_drivers(gd).await;
+
+    // next, do continuous reads
+    loop {
+
+    }
+}
+
+async fn read_reg(gd: &mut GateDriver, reg_addr: u8) -> u16 {
+    // RDData command:  CA[3:0], 0001000, RA[4:0]
+    // Nop command:     CA[3:0], 010101000010
+    // In order to read from the UCC5870, we need to send a RDData command, which has no concurrent response.
+    // The response is sent concurrently with the next command, the easiest way to do this is to follow up with a Nop
+    let cmd = GDMsgType::RDData as u16 | (reg_addr & 0x1F) as u16;
+    let nop = GDMsgType::Nop as u16;
+    let mut rx = [0u8; 2];
+
+    gd.write(&cmd.to_be_bytes()).await.unwrap();
+    gd.transfer(&mut rx, &nop.to_be_bytes()).await.unwrap();
+
+    u16::from_be_bytes(rx)
+}
+
+async fn write_reg(gd: &mut GateDriver, reg_addr: u8, data: u16) -> bool {
+    let addr_cmd = GDMsgType::Wra as u16 | (reg_addr & 0x1F) as u16;
+    let low_data_cmd = GDMsgType::Wrl as u16 | (data & 0xFF);
+    let high_data_cmd = GDMsgType::Wrh as u16 | (data >> 8);
+
+    gd.write(&addr_cmd.to_be_bytes()).await.unwrap();
+    gd.write(&low_data_cmd.to_be_bytes()).await.unwrap();
+    gd.write(&high_data_cmd.to_be_bytes()).await.unwrap();
+
+    read_reg(gd, reg_addr).await == (data)
+}
+
+// ADCDATAx registers
+// bits [15:10] -> timestamp
+// bits [9:0] -> data
+// ADC volts = data * 3.519mV
+async fn read_phase_voltage(gd: &mut GateDriver) -> f32 {
+    let raw = read_reg(gd, ADCDATA1).await & 0x03FF;
+    raw as f32 * GD_ADC_SCALE * PHASE_VOLTAGE_SCALE
+}
+
+async fn read_transistor_temperature(gd: &mut GateDriver) -> f32 {
+    // Thermistor NCU18XH103F60RB
+    // AI1, AI3, and AI5 can output a bias current, meaning there is no need for a voltage divider.
+    // default output is 0.3mA, max ADC voltage is 3.6V, corrosponds to 12kOhm -> ~20C
+    let raw = read_reg(gd, ADCDATA3).await & 0x03FF;
+    let v_therm = raw as f32 * GD_ADC_SCALE;
+    let r = v_therm / 0.3e-3;
+    let temp = 1.0 / (1.0 / 298.15 + logf(r/10e3)) - 273.15;
+    temp
+}
+
+async fn configure_gate_drivers(mut gd: [GateDriver; 6]) {
+    // CFG1 Register - Table 7-6
+    // UVLO Enabled, 3.3V Logic rail
+    let uv1_dis:u16 = 0x0;
+    let uvlo1_level: u16 = 0x0;
+    let ovlo1_level: u16 = 0x0;
+    let io_deglitch: u16 = 0x1; // 70ns filter
+    let gd_twn_pri_dis: u16 = 0x0; // Over temperature warning of gate driver VCC1 side enable:
+    let cfg1_reserved9: u16 = 0x0;
+    let ov1_dis: u16 = 0x0;
+    let cfg1_reserved7: u16 = 0x0;
+    let nflt_dout_mux: u16 = 0x0; // nFLT2 enabled
+    let tdead: u16 = 0x1; // dead time = tdead (decimal) * 70ns + 105ns
+
+    let cfg1_cmd = (uv1_dis << 15) | (uvlo1_level << 13) | (ovlo1_level << 11) | (io_deglitch << 9) | (gd_twn_pri_dis << 8) | (cfg1_reserved9 << 7) | (ov1_dis << 6) | (cfg1_reserved7 << 5) | (nflt_dout_mux << 4) | tdead;
+
+    // CFG2 Register - Table 7-7
+    let int_comm_pri_fault_p: u16 = 0x1; // report inter-die communication failure to nFLT1
+    let ovlo1_fault_p: u16 = 0x0; // report VCC1 OVLO to nFLT1
+    let uvlo1_fault_p: u16 = 0x0; // report VCC1 UVLO to nFLT1
+    let stp_fault_p: u16 = 0x0; // report STP fault to nFLT1
+    let clk_mon_pri_fault: u16 = 0x0; // report clock monitor failure to nFLT1
+    let spi_fault_p: u16 = 0x1; // report SPI failure to nFLT2
+    let cfg_crc_fault_p: u16 = 0x0; // report CRC failure to nFLT2
+    let int_reg_pri_fault_p: u16 = 0x0; // report internal register failure to nFLT1
+    let trim_crc_pri_fault_p: u16 = 0x0; // report trim CRC failure to nFLT*
+    let bist_pri_fault_p: u16 = 0x0; // report BIST failure to nFLT*
+    let cfg2_reserved4: u16 = 0x0;
+    let cfg_reserved3: u16 = 0x0;
+    let gd_twn_pri_fault_p: u16 = 0x0; // report over temperature warning to nFLT*
+    let vreg1_ilim_fault_p: u16 = 0x0; // report VREG1 ILIM to nFLT1
+    let pwm_check_fault_p: u16 = 0x0; // report PWM check failure to nFLT1
+
+    let cfg2_cmd = (int_comm_pri_fault_p << 15) | (ovlo1_fault_p << 14) | (uvlo1_fault_p << 13) | (stp_fault_p << 12) | (clk_mon_pri_fault << 11) | (spi_fault_p << 9) | (cfg_crc_fault_p << 8) | (int_reg_pri_fault_p << 7) | (trim_crc_pri_fault_p << 6) | (bist_pri_fault_p << 5) | (cfg2_reserved4 << 4) | (cfg_reserved3 << 3) | (gd_twn_pri_fault_p << 2) | (vreg1_ilim_fault_p << 1) | (pwm_check_fault_p);
+
+    // CFG3 Register - Table 7-8
+    let fs_state_uvlo1_fault: u16 = 0x0; // OUTH/OUTL outputs pulled low during unmasked VCC1 UVLO fault
+    let fs_state_ovlo1_fault: u16 = 0x0; // OUTH/OUTL outputs pulled low during unmasked VCC1 OVLO fault
+    let fs_state_pwm_chk: u16 = 0x0; // OUTH/OUTL outputs pulled low during unmasked PWM check fault
+    let fs_state_stp_fault: u16 = 0x0; // OUTH/OUTL outputs pulled low during unmasked shoot-through fault (covers bits 12-11)
+    let cfg3_reserved10: u16 = 0x0;
+    let fs_state_spi_fault: u16 = 0x2; // OUTH/OUTL outputs no action during unmasked SPI fault (covers bits 9-8)
+    let fs_state_int_reg_pri_fault: u16 = 0x0; // OUTH/OUTL outputs pulled low during unmasked internal register fault
+    let fs_state_int_comm_pri_fault: u16 = 0x0; // OUTH/OUTL outputs pulled low during unmasked inter-die communication fault
+    let ito1_en: u16 = 0x1; // Current source output at AI1, AI3, AI5 enabled
+    let ito2_en: u16 = 0x0; // Current source output at AI2, AI4, AI6 disabled
+    let fs_state_cfg_crc_pri_fault: u16 = 0x0; // OUTH/OUTL outputs pulled low in the case of configuration register CRC fault
+    let ai_iztc_sel: u16 = 0x2; // AI3 bias current on (covers bits 2-0)
+
+    let cfg3_cmd = (fs_state_uvlo1_fault << 15) | (fs_state_ovlo1_fault << 14) | (fs_state_pwm_chk << 13) | (fs_state_stp_fault << 11) | (cfg3_reserved10 << 10) | (fs_state_spi_fault << 8) | (fs_state_int_reg_pri_fault << 7) | (fs_state_int_comm_pri_fault << 6) | (ito1_en << 5) | (ito2_en << 4) | (fs_state_cfg_crc_pri_fault << 3) | (ai_iztc_sel << 0);
+
+    // CFG4 Register - Table 7-9
+    let uv2_dis: u16 = 0x0; // VCC2 UVLO enabled
+    let ps_tsd_deglitch: u16 = 0x0; // 250ns power switch thermal shutdown deglitch filter time (covers bits 14-13)
+    let desat_deglitch: u16 = 0x0; //158ns desaturation glitch timer
+    let ov2_dis: u16 = 0x0; // VCC2 OVLO enabled
+    let mclp_cfg: u16 = 0x0; // internal miller clamp
+    let gm_blk: u16 = 0x1; // 1000ns gate voltage monitor blanking time (covers bits 9-8)
+    let gm_dis: u16 = 0x0; // gate voltage monitor enabled
+    let mclp_dis: u16 = 0x0; // miller clamp enabled
+    let vceclp_en: u16 = 0x0; // VCE clamp disabled
+    let desat_en: u16 = 0x1; // desaturation detection enabled
+    let scp_dis: u16 = 0x0; // short circuit protection enabled
+    let ocp_dis: u16 = 0x0; // overcurrent protection enabled
+    let ps_tsd_en: u16 = 0x1; // power switch thermal shutdown enabled
+    let uvov3_en: u16 = 0x0; // VEE2 UVLO and OVLO function disabled
+
+    let cfg4_cmd = (uv2_dis << 15) | (ps_tsd_deglitch << 13) | (desat_deglitch << 12) | (ov2_dis << 11) | (mclp_cfg << 10) | (gm_blk << 8) | (gm_dis << 7) | (mclp_dis << 6) | (vceclp_en << 5) | (desat_en << 4) | (scp_dis << 3) | (ocp_dis << 2) | (ps_tsd_en << 1) | (uvov3_en);
+
+    // CFG5 Register - Table 7-10
+    let gm_sto2lto_dis: u16 = 0x0; // gate monitor enabled during sto or 2ltoff
+    let desatth: u16 = 0xE; // V_desat = 2.5V + 500mV * desatth (covers bits 14-11)
+    let desat_chg_curr: u16 = 0x3; // Blanking cap charging current = 1mA (covers bits 10-9)
+    let desat_dchg_en: u16 = 0x1; // Desat input pull down current enabled
+    let mclpth: u16 = 0x1; // Active miller clamp threshold voltage = 2V (covers bits 7-6)
+    let sto_curr: u16 = 0x2; // Soft turn-off current = 0.3A (covers bits 5-4)
+    let ltoff_sto_en: u16 = 0x0; // STO/2LTOFF is disabled (covers bits 3-1)
+    let pwm_mute_en: u16 = 0x1; // PWM is muted for t_mute in case of SC/OC/OT faults
+
+    let cfg5_cmd = (gm_sto2lto_dis << 15) | (desatth << 11) | (desat_chg_curr << 9) | (desat_dchg_en << 8) | (mclpth << 6) | (sto_curr << 4) | (ltoff_sto_en << 1) | (pwm_mute_en << 2);
+    
+    // CFG6 Register - Table 7-11
+    // CFG7 Register - Table 7-12
+    // CFG8 Register - Table 7-13
+
+    // Write configuration registers to all gate drivers
+    for gd in gd.iter_mut() {
+        write_reg(gd, CFG1, cfg1_cmd).await;
+        write_reg(gd, CFG2, cfg2_cmd).await;
+        write_reg(gd, CFG3, cfg3_cmd).await;
+        write_reg(gd, CFG4, cfg4_cmd).await;
+        write_reg(gd, CFG5, cfg5_cmd).await;
+        write_reg(gd, CFG6, cfg6_cmd).await;
+        write_reg(gd, CFG7, cfg7_cmd).await;
+        write_reg(gd, CFG8, cfg8_cmd).await;
+    }
+}

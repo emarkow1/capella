@@ -14,7 +14,7 @@ use core::task::Poll;
 
 use embassy_stm32::gpio::{AfType, Flex, OutputType, Pull, Speed};
 use embassy_stm32::interrupt::typelevel::{self, Binding, Handler, Interrupt};
-use embassy_stm32::peripherals::{PC0, PD3, PD6, PE4, PE7, RCC};
+use embassy_stm32::peripherals::{PE10, PD3, PD6, PE4, PE7, RCC};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::{Peri, pac, rcc};
 use embassy_sync::waitqueue::AtomicWaker;
@@ -136,7 +136,7 @@ impl<'d> InverterCurrents<'d> {
         phase_a: Peri<'d, PD6>,
         phase_b: Peri<'d, PE7>,
         phase_c: Peri<'d, PE4>,
-        dc: Peri<'d, PC0>,
+        dc: Peri<'d, PE10>,
         _irqs: impl Binding<typelevel::DFSDM1_FLT0, InterruptHandler>
         + Binding<typelevel::DFSDM1_FLT1, InterruptHandler>
         + Binding<typelevel::DFSDM1_FLT2, InterruptHandler>
