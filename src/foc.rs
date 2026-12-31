@@ -1,3 +1,4 @@
+use core::f32::consts::E;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 
@@ -19,11 +20,12 @@ use crate::gate_driver::GD_FAULTED;
 use crate::dfsdm;
 use crate::dfsdm::*;
 use crate::can::{CURRENT_CMD, LIMIT_CMD, CURRENTS};
+use crate::statemachine::{EVENT_QUEUE, EventframeState};
 use crate::Irqs;
 
 pub static ARMED: AtomicBool = AtomicBool::new(false);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1); //adjust timing as necessary
-
+pub static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 
 // ADC counts at zero signal. Nominal mid-scale of the 16-bit ADC, assuming the front end
 // biases each signal to VREF+ / 2. Replace with measured values.
@@ -103,13 +105,7 @@ impl Foc<'_> {
             let ready = ARMED.load(Ordering::Acquire)
                 && !GD_FAULTED.load(Ordering::Acquire)
                 && !break_tripped();
-            let (true, Some((iq_ref, id_ref, _)), Some((dcl, ccl, _))) = (ready, command, limit) else {
-                self.pwm.set_master_output_enable(false);
-                // reset PI integrators
-                q_accumulator = 0.0;
-                d_accumulator = 0.0;
-                continue;
-            };
+
 
             // TODO: Implement current limiting
 
@@ -121,6 +117,18 @@ impl Foc<'_> {
                 [theta, theta - shift, theta + shift].map(libm::sincosf);
 
             CURRENTS.lock(|c| c.set(Some([ia_meas, ib_meas, ic_meas, idc_meas])));
+
+            let (true, Some((iq_ref, id_ref, _)), Some((dcl, ccl, _))) = (ready, command, limit) else {
+                self.pwm.set_master_output_enable(false);
+                // reset PI integrators
+                q_accumulator = 0.0;
+                d_accumulator = 0.0;
+
+                EVENT_QUEUE.send(EventframeState::CommsDown).await;
+                continue;
+            };
+            EVENT_QUEUE.send(EventframeState::CommsUp).await;
+            
 
             let id_meas = root2_3 * (ia_meas * c0 + ib_meas * c1 + ic_meas * c2);
             let iq_meas = -root2_3 * (ia_meas * s0 + ib_meas * s1 + ic_meas * s2);

@@ -1,4 +1,4 @@
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cortex_m::interrupt;
 use embassy_stm32::{exti::ExtiInput, gpio::Output, mode::Async, spi::{mode::Master, Spi}};
@@ -13,6 +13,8 @@ use embassy_stm32::peripherals::{PE2, PE3};
 
 use crate::foc::clear_break;
 use crate::statemachine::*;
+use crate::can::send_can_message;
+use cangen::{GateDriverFaults1, ToCanFrame};
 use embassy_futures::select::select;
 
 pub type SpiBus = Mutex<NoopRawMutex, Spi<'static, Async, Master>>;
@@ -21,7 +23,8 @@ pub type GateDriver = SpiDevice<'static, NoopRawMutex, Spi<'static, Async, Maste
 // since a read spans two SPI transactions.
 pub type SharedGateDriver = Mutex<NoopRawMutex, GateDriver>;
 
-pub static GD_FAULTED: AtomicBool = AtomicBool::new(false);
+// Starts true so that the PWM stays off until the fault watcher has configured the gate drivers
+pub static GD_FAULTED: AtomicBool = AtomicBool::new(true);
 
 
 // UCC5870 max SPI frequency: 4 MHz
@@ -74,18 +77,108 @@ const STATUS4: u8 = 0x19; // Status register 4: Fault status.
 const STATUS5: u8 = 0x1A; // Status register 5: Fault status.
 const CONTROL1: u8 = 0x1B; // Control register 1: Diagnostic commands.
 const CONTROL2: u8 = 0x1C; // Control register 2: Diagnostic commands.
+const CLR_STAT_REG: u16 = 1 << 15; // CONTROL2[15]: Clears the status registers
 const ADCCFG: u8 = 0x1D; // ADC setting
 const DOUTCFG: u8 = 0x1E; // DOUT function setting
+
+// Gate driver fault codes, sent in the 0x200 CAN message (gd_fault1, gd_fault2). See docs/faults.md
+// gd_fault3 in the 0x204 CAN message is reserved for future use
+// Bits 31-28 hold the gate driver ID, bits 27-0 hold the fault code
+
+// gd_fault1
+const GD_FAULT1_DESAT: u32 = 0x0000001; // STATUS3[0]: Desaturation detected (overcurrent)
+const GD_FAULT1_OC: u32 = 0x0000002; // STATUS3[1]: Overcurrent on AI2/4/6
+const GD_FAULT1_SC: u32 = 0x0000004; // STATUS3[2]: Short circuit on AI2/4/6
+const GD_FAULT1_PS_TSD: u32 = 0x0000008; // STATUS3[5]: Power switch overtemperature on AI1/3/5
+const GD_FAULT1_VCEOV: u32 = 0x0000010; // STATUS3[6]: VCE clamp triggered soft turn-off
+const GD_FAULT1_GM: u32 = 0x0000020; // STATUS3[14]: Gate voltage doesn't match the commanded state
+const GD_FAULT1_UVLO1: u32 = 0x0000040; // STATUS2[13]: Undervoltage on VCC1
+const GD_FAULT1_OVLO1: u32 = 0x0000080; // STATUS2[12]: Overvoltage on VCC1
+const GD_FAULT1_UVLO2: u32 = 0x0000100; // STATUS3[7]: Undervoltage on VCC2
+const GD_FAULT1_OVLO2: u32 = 0x0000200; // STATUS3[8]: Overvoltage on VCC2
+const GD_FAULT1_UVLO3: u32 = 0x0000400; // STATUS3[9]: Undervoltage on VEE2
+const GD_FAULT1_OVLO3: u32 = 0x0000800; // STATUS3[10]: Overvoltage on VEE2
+const GD_FAULT1_VREG1_ILIMIT: u32 = 0x0001000; // STATUS2[10]: VREG1 current limit triggered
+const GD_FAULT1_VREG2_ILIMIT: u32 = 0x0002000; // STATUS3[3]: VREG2 current limit triggered
+const GD_FAULT1_INT_REG_PRI: u32 = 0x0004000; // STATUS2[8]: Primary side internal rail under/overvoltage
+const GD_FAULT1_INT_REG_SEC: u32 = 0x0008000; // STATUS3[13]: Secondary side internal rail under/overvoltage
+const GD_FAULT1_GD_TWN_PRI: u32 = 0x0010000; // STATUS1[1]: Overtemperature warning
+const GD_FAULT1_GD_TWN_SEC: u32 = 0x0020000; // STATUS4[13]: Overtemperature warning
+const GD_FAULT1_GD_TSD_SEC: u32 = 0x0040000; // STATUS4[12]: Overtemperature shutdown
+const GD_FAULT1_PWM_COMP_CHK: u32 = 0x0080000; // STATUS1[5]: Secondary side input doesn't match IN+
+const GD_FAULT1_STP: u32 = 0x0100000; // STATUS2[11]: Shoot-through: IN+ and IN- are both high
+const GD_FAULT1_SPI: u32 = 0x0200000; // STATUS2[9]: Bad clock count or CRC mismatch
+const GD_FAULT1_INT_COMM_PRI: u32 = 0x0400000; // STATUS2[7]: Communication failure between dies
+const GD_FAULT1_INT_COMM_SEC: u32 = 0x0800000; // STATUS3[12]: Communication failure between dies
+const GD_FAULT1_BIST_PRI: u32 = 0x1000000; // STATUS2[6]: Power-up self-test failed
+const GD_FAULT1_BIST_SEC: u32 = 0x2000000; // STATUS4[8]: Power-up self-test failed
+const GD_FAULT1_CLK_MON_PRI: u32 = 0x4000000; // STATUS2[5]: Clock mismatch
+const GD_FAULT1_CLK_MON_SEC: u32 = 0x8000000; // STATUS4[7]: Clock mismatch
+
+// (STATUS register number, bit, fault code)
+const GD_FAULT1_MAP: [(usize, u32, u32); 28] = [
+    (3, 0, GD_FAULT1_DESAT),
+    (3, 1, GD_FAULT1_OC),
+    (3, 2, GD_FAULT1_SC),
+    (3, 5, GD_FAULT1_PS_TSD),
+    (3, 6, GD_FAULT1_VCEOV),
+    (3, 14, GD_FAULT1_GM),
+    (2, 13, GD_FAULT1_UVLO1),
+    (2, 12, GD_FAULT1_OVLO1),
+    (3, 7, GD_FAULT1_UVLO2),
+    (3, 8, GD_FAULT1_OVLO2),
+    (3, 9, GD_FAULT1_UVLO3),
+    (3, 10, GD_FAULT1_OVLO3),
+    (2, 10, GD_FAULT1_VREG1_ILIMIT),
+    (3, 3, GD_FAULT1_VREG2_ILIMIT),
+    (2, 8, GD_FAULT1_INT_REG_PRI),
+    (3, 13, GD_FAULT1_INT_REG_SEC),
+    (1, 1, GD_FAULT1_GD_TWN_PRI),
+    (4, 13, GD_FAULT1_GD_TWN_SEC),
+    (4, 12, GD_FAULT1_GD_TSD_SEC),
+    (1, 5, GD_FAULT1_PWM_COMP_CHK),
+    (2, 11, GD_FAULT1_STP),
+    (2, 9, GD_FAULT1_SPI),
+    (2, 7, GD_FAULT1_INT_COMM_PRI),
+    (3, 12, GD_FAULT1_INT_COMM_SEC),
+    (2, 6, GD_FAULT1_BIST_PRI),
+    (4, 8, GD_FAULT1_BIST_SEC),
+    (2, 5, GD_FAULT1_CLK_MON_PRI),
+    (4, 7, GD_FAULT1_CLK_MON_SEC),
+];
+
+// gd_fault2
+const GD_FAULT2_CFG_CRC_PRI: u32 = 0x0000010; // STATUS2[4]: Configuration register changed unexpectedly
+const GD_FAULT2_CFG_CRC_SEC: u32 = 0x0000020; // STATUS4[6]: Configuration register changed unexpectedly
+const GD_FAULT2_TRIM_CRC_PRI: u32 = 0x0000040; // STATUS2[3]: Internal trim data corrupted
+const GD_FAULT2_TRIM_CRC_SEC: u32 = 0x0000080; // STATUS4[5]: Internal trim data corrupted
+const GD_FAULT2_ADC: u32 = 0x0000100; // STATUS5[15]: VREF out of range, or PWM too fast for ADC (30kHz)
+
+// (STATUS register number, bit, fault code)
+const GD_FAULT2_MAP: [(usize, u32, u32); 5] = [
+    (2, 4, GD_FAULT2_CFG_CRC_PRI),
+    (4, 6, GD_FAULT2_CFG_CRC_SEC),
+    (2, 3, GD_FAULT2_TRIM_CRC_PRI),
+    (4, 5, GD_FAULT2_TRIM_CRC_SEC),
+    (5, 15, GD_FAULT2_ADC),
+];
+
+// Several faults can be active at once, so every matching bit is set
+fn decode_faults(status: &[u16; 5], map: &[(usize, u32, u32)]) -> u32 {
+    let mut faults = 0;
+    for &(reg, bit, code) in map {
+        // STATUS1 is at index 0
+        if (status[reg - 1] >> bit) & 1 == 1 {
+            faults |= code;
+        }
+    }
+    faults
+}
 
 
 #[embassy_executor::task]
 pub async fn gate_driver_spi_task(gds: &'static [SharedGateDriver; 6]) -> ! {
-    // First configure gate drivers
-    if !configure_gate_drivers(gds).await {
-        error!("Failed to configure gate drivers");
-    }
-
-    // next, do continuous reads
+    // The fault watcher configures the gate drivers, so this task only does continuous reads
     loop {
         // Read phase voltages and transistor temperatures
         // Low side gate drivers (GD2, GD4, GD6) measure the phase voltages
@@ -103,37 +196,106 @@ pub async fn gate_driver_spi_task(gds: &'static [SharedGateDriver; 6]) -> ! {
     }
 }
 
-// This task MUST spawn before the state machine and gd_spi_task, otherwise a fault on boot would not be detected
+// Faults that stay latched until the board is power cycled. Turning the gate off makes these go away,
+// so clearing them automatically would keep switching back into a short.
+const GD_FAULT1_LATCHED: u32 = GD_FAULT1_DESAT | GD_FAULT1_OC | GD_FAULT1_SC;
+
+// STATUS1[8:6] holds the operating state, which only reads as Configuration 2 (2) or Active (3) when the
+// status registers are readable. Anything else means the chip is in reset, not configured, or not responding.
+fn status_valid(status: &[u16; 5]) -> bool {
+    matches!((status[0] >> 6) & 0x7, 2 | 3)
+}
+
+// This task owns the gate driver configuration. It brings the drivers up at boot and after every fault,
+// since some faults reset the configuration registers.
 #[embassy_executor::task]
 pub async fn gd_fault_watcher(gds: &'static [SharedGateDriver; 6], mut nflt1: ExtiInput<'static, Async>, mut nflt2: ExtiInput<'static, Async>) -> ! {
     loop {
-        select(nflt1.wait_for_low(), nflt2.wait_for_low()).await;
         // The TIM1 break inputs have already shut off the PWM in hardware. This keeps it off and tells the state machine.
         // The gate drivers can be disabled over SPI, but this will take longer
-        GD_FAULTED.store(true, core::sync::atomic::Ordering::Relaxed);
+        GD_FAULTED.store(true, Ordering::Release);
         EVENT_QUEUE.send(EventframeState::SelfFault).await;
+
+        recover_gate_drivers(gds, &nflt1, &nflt2).await;
+
+        // Enable the drivers while the PWM is still off
+        for gd in gds.iter() {
+            enable_gate_driver(&mut *gd.lock().await).await;
+        }
+        clear_break();
+        GD_FAULTED.store(false, Ordering::Release);
+        EVENT_QUEUE.send(EventframeState::SelfFaultCleared).await;
+
+        select(nflt1.wait_for_low(), nflt2.wait_for_low()).await;
+    }
+}
+
+// Reports and clears faults until the drivers are configured and fault free. Never returns after a latched fault.
+async fn recover_gate_drivers(gds: &[SharedGateDriver; 6], nflt1: &ExtiInput<'static, Async>, nflt2: &ExtiInput<'static, Async>) {
+    let mut reported = [(0u32, 0u32); 6];
+    loop {
         for gd in gds.iter() {
             disable_gate_driver(&mut *gd.lock().await).await;
         }
 
-        // Once gate drives are disabled, read the status registers and figure out which driver failed and why
-        let mut statuses = [[0u16; 5]; 6];
+        // Read every driver before clearing anything, so that a latched fault is never erased
+        let mut readable = [false; 6];
+        let mut latched = false;
         for (i, gd) in gds.iter().enumerate() {
-            statuses[i] = read_status_registers(&mut *gd.lock().await).await;
-            // TODO: parse statuses and log faults over CAN
+            let status = read_status_registers(&mut *gd.lock().await).await;
+            readable[i] = status_valid(&status);
+            if !readable[i] {
+                continue;
+            }
+            let faults = (decode_faults(&status, &GD_FAULT1_MAP), decode_faults(&status, &GD_FAULT2_MAP));
+            latched |= faults.0 & GD_FAULT1_LATCHED != 0;
+            // Only report changes, since this loop repeats while a fault persists
+            if faults != (0, 0) && faults != reported[i] {
+                report_faults(i, faults.0, faults.1).await;
+            }
+            reported[i] = faults;
         }
-        // Wait on the level, since the pins may have gone high during the SPI traffic above
-        while nflt1.is_low() || nflt2.is_low() {
-            nflt1.wait_for_high().await;
-            nflt2.wait_for_high().await;
+
+        if latched {
+            error!("Gate driver fault latched. Power cycle to reset");
+            // GD_FAULTED stays set and the drivers stay disabled
+            core::future::pending::<()>().await;
         }
-        clear_break();
-        GD_FAULTED.store(false, core::sync::atomic::Ordering::Relaxed);
-        EVENT_QUEUE.send(EventframeState::SelfFaultCleared).await;
-        for gd in gds.iter() {
-            enable_gate_driver(&mut *gd.lock().await).await;
+
+        for (i, gd) in gds.iter().enumerate() {
+            if readable[i] {
+                // CLR_STAT_REG always reads back as 0, so ignore the result
+                let _ = write_reg(&mut *gd.lock().await, CONTROL2, CLR_STAT_REG).await;
+            }
+        }
+        Timer::after_millis(10).await;
+
+        // nFLT is also held low until the drivers finish their power-up self-tests
+        if nflt1.is_low() || nflt2.is_low() {
+            continue;
+        }
+        if !configure_gate_drivers(gds).await {
+            Timer::after_millis(100).await;
+            continue;
+        }
+        // Configuring can unmask a fault, so check again
+        Timer::after_millis(10).await;
+        if nflt1.is_high() && nflt2.is_high() {
+            return;
         }
     }
+}
+
+// Each driver gets its own message. In both fields, bits 31-28 hold the gate driver ID and bits 27-0 hold the faults
+async fn report_faults(index: usize, faults1: u32, faults2: u32) {
+    let id = (index as u32) << 28;
+    let gd_fault1 = id | faults1;
+    let gd_fault2 = id | faults2;
+    error!("GD{}: gd_fault1 = {:#010x}, gd_fault2 = {:#010x}", index + 1, gd_fault1, gd_fault2);
+    let msg = GateDriverFaults1::new()
+        .with_gd_fault1(gd_fault1)
+        .with_gd_fault2(gd_fault2);
+    send_can_message(msg.to_can_frame()).await;
 }
 
 // There's definitely a way to read a queue of commands, leveraging the fact that the gate driver will respond to the next command with the previous command's response. 
@@ -204,11 +366,8 @@ async fn read_status_registers(gd: &mut GateDriver) -> [u16; 5] {
     status
 }
 
+// Leaves the drivers disabled. Returns false if any register doesn't read back as written.
 async fn configure_gate_drivers(gds: &[SharedGateDriver; 6]) -> bool {
-    if GD_FAULTED.load(core::sync::atomic::Ordering::Relaxed) {
-        error!("Gate driver fault detected, cannot configure gate drivers");
-        return false;
-    }
     // CFG1 Register - Table 7-6
     // UVLO Enabled, 3.3V Logic rail
     let uv1_dis:u16 = 0x0;
@@ -395,11 +554,5 @@ async fn configure_gate_drivers(gds: &[SharedGateDriver; 6]) -> bool {
         }
     }
 
-    if !success.iter().all(|&ok| ok) {
-        return false;
-    }
-    for gd in gds.iter() {
-        enable_gate_driver(&mut *gd.lock().await).await;
-    }
-    true
+    success.iter().all(|&ok| ok)
 }

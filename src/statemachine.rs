@@ -6,6 +6,8 @@ use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex};
 use embassy_sync::channel::Channel;
 
 use crate::foc::{self, ARMED};
+use crate::can;
+use crate::can::{send_can_message};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
 enum State {
@@ -77,6 +79,19 @@ pub async fn state_machine_task() -> ! { //TODO: Put all the peripherals in here
             }
             if state == State::SupervisoryFault {
                 warn!("Exiting supervisory fault state")
+            }
+            if state == State::Preparation {
+                warn!("Exiting preparation state")
+            }
+            if new == State::SelfFault {
+                warn!("Entering self fault state")
+            }
+            if new == State::SupervisoryFault {
+                warn!("Entering supervisory fault state")
+            }
+            if state == State::Armed && new == State::Preparation {
+                warn!("Comms Timeout. Entering preparation state")
+
             }
             state = new;
         }
