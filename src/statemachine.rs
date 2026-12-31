@@ -2,7 +2,7 @@ use core::sync::atomic::Ordering;
 
 use defmt::warn;
 use embassy_stm32::pac::comp::regs::Or;
-use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex};
 use embassy_sync::channel::Channel;
 
 use crate::foc::{self, ARMED};
@@ -26,7 +26,7 @@ pub enum EventframeState {
 }
 
 const QUEUE_SIZE: usize = 24;
-pub static EVENT_QUEUE: Channel<ThreadModeRawMutex, EventframeState, QUEUE_SIZE> = Channel::new();
+pub static EVENT_QUEUE: Channel<CriticalSectionRawMutex, EventframeState, QUEUE_SIZE> = Channel::new();
 
 fn next_state(
     state: State,
@@ -44,9 +44,9 @@ fn next_state(
         (State::Armed, CommsDown) => State::SupervisoryFault,
         (State::Armed, SupervisoryFault) => State::SupervisoryFault,
         (State::Preparation, CommsUp) => State::Armed,
-        (State::SupervisoryFault, SupervisoryFaultCleared) => State::Armed,
+        (State::SupervisoryFault, SupervisoryFaultCleared) => State::Preparation,
         (State::SupervisoryFault, _) => State::SupervisoryFault,
-        (State::SelfFault, SelfFaultCleared) => State::Armed,
+        (State::SelfFault, SelfFaultCleared) => State::Preparation,
         (State::SelfFault, _) => State::SelfFault,
         _ => state
     }

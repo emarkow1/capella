@@ -27,8 +27,10 @@ pub static INCOMING: Channel<ThreadModeRawMutex, Frame, CHANNEL_SIZE> = Channel:
 /// Frames queued by the program, waiting to go out on the bus.
 pub static OUTGOING: Channel<ThreadModeRawMutex, Frame, CHANNEL_SIZE> = Channel::new();
 
+pub static CURRENTS: Mutex<CriticalSectionRawMutex, Cell<Option<[f32; 4]>>> = Mutex::new(Cell::new(None));
 pub static CURRENT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32, Instant)>>> = Mutex::new(Cell::new(None));
-pub static LIMIT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32)>>> = Mutex::new(Cell::new(None));
+pub static LIMIT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32, Instant)>>> = Mutex::new(Cell::new(None));
+pub static VOLTAGES: Mutex<CriticalSectionRawMutex, Cell<Option<[f32; 4]>>> = Mutex::new(Cell::new(None));
 
 pub async fn send_can_message(frame: Frame) {
     OUTGOING.send(frame).await;
@@ -87,7 +89,7 @@ pub async fn can_inbox_task() -> ! {
                 let dcl: f32 = m.dcl();
                 let ccl: f32 = m.ccl();
                 LIMIT_CMD.lock(|c| 
-                    c.set(Some((dcl, ccl))));
+                    c.set(Some((dcl, ccl, Instant::now()))));
                 warn!("Limits Changed!!!\nDCL: {} A\nCCL: {} A", dcl, ccl)
             }
             Some(_) => {
@@ -97,5 +99,31 @@ pub async fn can_inbox_task() -> ! {
                 warn!("Did not receive CAN Frame.");
             }
         };
+    }
+}
+
+#[embassy_executor::task]
+pub async fn can_telemetry_task() -> ! {
+    let mut ticker = Ticker::every(Duration::from_millis(10));
+    loop {
+        ticker.next().await;
+        let currents = CURRENTS.lock(|c| c.get());
+        if let Some([ia, ib, ic, idc]) = currents {
+            let msg = cangen::CurrentInfo::new()
+                .with_phase_a_current(ia)
+                .with_phase_b_current(ib)
+                .with_phase_c_current(ic)
+                .with_dc_current(idc);
+            send_can_message(msg.to_can_frame()).await;
+        }
+        let voltages = VOLTAGES.lock(|c| c.get());
+        if let Some([va, vb, vc, vdc]) = voltages {
+            let msg = cangen::VoltageInfo::new()
+                .with_phase_a_voltage(va)
+                .with_phase_b_voltage(vb)
+                .with_phase_c_voltage(vc)
+                .with_dc_voltage(vdc);
+            send_can_message(msg.to_can_frame()).await;
+        }
     }
 }

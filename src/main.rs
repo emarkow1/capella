@@ -19,11 +19,14 @@ use {defmt_rtt as _, panic_probe as _};
 
 use embassy_executor::Spawner;
 use embassy_executor::Executor;
-use embassy_stm32::{gpio::{self, Level, Output, OutputType, Speed}, pac::spi, time::mhz, wdg::IndependentWatchdog};
+use embassy_stm32::{gpio::{self, Level, Output, OutputType, Speed, Pull}, pac::spi, time::mhz, wdg::IndependentWatchdog};
 use embassy_stm32::{Config, bind_interrupts, dma, pac, peripherals, rcc};
 use embassy_stm32::peripherals::IWDG1;
 use embassy_stm32::time::{hz, khz};
-use embassy_stm32::timer::complementary_pwm::{ComplementaryPwm, ComplementaryPwmPin, IdlePolarity, Ossi, Ossr};
+use embassy_stm32::Peri;
+use embassy_stm32::gpio::{AfType, Flex};
+use embassy_stm32::timer::{BkIn1, BkIn2, BreakInput, BreakInputPin};
+use embassy_stm32::timer::complementary_pwm::{BreakInputPolarity, FilterValue, ComplementaryPwm, ComplementaryPwmPin, IdlePolarity, Ossi, Ossr};
 use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::low_level::{CountingMode};
@@ -42,9 +45,7 @@ use embassy_stm32::spi::{Config as SpiConfig, Spi};
 
 use libm;
 
-// One entry per channel in the sequence: vrefint, PC0, PC1.
-#[unsafe(link_section = ".ram_d3")]
-static mut DMA_BUF: [u16; 3] = [0; 3];
+use embassy_stm32::exti::{self, ExtiInput};
 
 // A conversion takes 3 * SDFM_OVERSAMPLING + 3 clocks and must fit in one PWM period.
 // Check the clock against the modulator's datasheet.
@@ -59,9 +60,12 @@ bind_interrupts!(struct Irqs {
     DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
     DMA1_STREAM2 => dma::InterruptHandler<peripherals::DMA1_CH2>;
     DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
+    EXTI2 => exti::InterruptHandler<embassy_stm32::interrupt::typelevel::EXTI2>;
+    EXTI3 => exti::InterruptHandler<embassy_stm32::interrupt::typelevel::EXTI3>;
 });
 
 static SPI_BUS: StaticCell<gate_driver::SpiBus> = StaticCell::new(); //
+static GATE_DRIVERS: StaticCell<[gate_driver::SharedGateDriver; 6]> = StaticCell::new();
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -124,12 +128,31 @@ async fn main(_spawner: Spawner) {
     });
     // Keep driving the pins at their idle level when MOE = 0, instead of releasing them.
     pwm.set_off_state_selection_idle(Ossi::IDLE_LEVEL);
+    // Break input 2 requires both OSSI and OSSR to be set.
+    pwm.set_off_state_selection_run(Ossr::IDLE_LEVEL);
 
     // The HAL's new() already set MOE, so turn the outputs off before enabling channels.
     pwm.set_master_output_enable(false);
     for ch in [Channel::Ch1, Channel::Ch2, Channel::Ch3] {
         pwm.enable(ch);
     }
+
+    // nFLT1 and nFLT2 (active low) shut off the PWM in hardware through the break inputs.
+    // They are also wired to PE2 and PE3, which the fault watcher uses.
+    // Dropping these would disconnect the pins, so they must live as long as main.
+    let _nflt1_break = break_pin::<BkIn1>(p.PE15);
+    let _nflt2_break = break_pin::<BkIn2>(p.PA12);
+    pwm.set_break_polarity(BreakInputPolarity::ACTIVE_LOW);
+    pwm.set_break2_polarity(BreakInputPolarity::ACTIVE_LOW);
+    pwm.set_break_filter(FilterValue::FCK_INT_N8); // 8 timer clocks, 40 ns at 200 MHz
+    pwm.set_break2_filter(FilterValue::FCK_INT_N8);
+    pwm.set_break_input_pin_enable(true);
+    pwm.set_break2_input_pin_enable(true);
+    pwm.set_automatic_output_enable(false); // only software may turn the PWM back on
+    pwm.set_break_enable(true);
+    pwm.set_break2_enable(true);
+    foc::clear_break();
+
     // To set all outputs low in other circumstances
     // pwm.set_master_output_enable(false); // all six outputs low
     // pwm.set_master_output_enable(true);  // resume PWM
@@ -162,7 +185,6 @@ async fn main(_spawner: Spawner) {
 
     // Set up resolver excitation and reading
     let adc = Adc::new(p.ADC1);
-    let readings = [0u16; 3];
 
     let dma = p.DMA1_CH1;
     // let mut vrefint = adc.enable_vrefint().degrade_adc();
@@ -187,7 +209,7 @@ async fn main(_spawner: Spawner) {
     
     info!("Resolver pins configured!");
 
-    let mut debug_led = Output::new(p.PE15, Level::High, Speed::Low);
+    let mut debug_led = Output::new(p.PC2, Level::High, Speed::Low);
 
     // CH4 has no pin: it triggers the current sensing on TRGO2, early enough that the
     // measurement is centred on the counter reaching 0.
@@ -217,6 +239,7 @@ async fn main(_spawner: Spawner) {
     let gate_driver4 = SpiDevice::new(spi_bus, gd_cs4);
     let gate_driver5 = SpiDevice::new(spi_bus, gd_cs5);
     let gate_driver6 = SpiDevice::new(spi_bus, gd_cs6);
+    let gate_drivers = GATE_DRIVERS.init([gate_driver1, gate_driver2, gate_driver3, gate_driver4, gate_driver5, gate_driver6].map(Mutex::new));
 
 
     let (can_tx_half, can_rx_half) = can::init(can::CanPins {
@@ -238,19 +261,33 @@ async fn main(_spawner: Spawner) {
     );
     info!("CAN Configured!");
 
+    // Set up nFLT pins for gate driver fault detection
+    let nflt1 = ExtiInput::new(p.PE2, p.EXTI2, Pull::Up, Irqs);
+    let nflt2 = ExtiInput::new(p.PE3, p.EXTI3, Pull::Up, Irqs);
+
     // Configure Watchdog
     // This should probably be the last thing we do
-    let mut watchdog = IndependentWatchdog::new(p.IWDG1, 20_000);
+    let mut watchdog = IndependentWatchdog::new(p.IWDG1, 20_000_000);
     watchdog.unleash();
     _spawner.spawn(watchdog_task(watchdog).unwrap());
     info!("Independent watchdog configured!");
 
     // State Machine takes over
+    _spawner.spawn(gd_fault_watcher(gate_drivers, nflt1, nflt2).unwrap());
     _spawner.spawn(state_machine_task().unwrap());
-    _spawner.spawn(gate_driver_spi_task([gate_driver1, gate_driver2, gate_driver3, gate_driver4, gate_driver5, gate_driver6]).unwrap());
+    _spawner.spawn(gate_driver_spi_task(gate_drivers).unwrap());
     _spawner.spawn(can::can_inbox_task().unwrap());
+    _spawner.spawn(can::can_telemetry_task().unwrap());
 
     foc::Foc {pwm, currents, adc, dma, cosine, sine, excitation, vdc_adc}.run().await
+}
+
+/// Connects a pin to a TIM1 break input, pulled up because nFLT is open drain.
+fn break_pin<B: BreakInput>(pin: Peri<'static, impl BreakInputPin<peripherals::TIM1, B>>) -> Flex<'static> {
+    let af = pin.af_num();
+    let mut pin = Flex::new(pin);
+    pin.set_as_af_unchecked(af, AfType::input(Pull::Up));
+    pin
 }
 
 fn sync_tim1_tim8(tim8_phase: u16) {

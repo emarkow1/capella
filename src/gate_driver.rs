@@ -1,3 +1,5 @@
+use core::sync::atomic::AtomicBool;
+
 use cortex_m::interrupt;
 use embassy_stm32::{exti::ExtiInput, gpio::Output, mode::Async, spi::{mode::Master, Spi}};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
@@ -9,10 +11,18 @@ use embassy_time::Timer;
 use self::panic;
 use embassy_stm32::peripherals::{PE2, PE3};
 
+use crate::foc::clear_break;
+use crate::statemachine::*;
+use embassy_futures::select::select;
+
 pub type SpiBus = Mutex<NoopRawMutex, Spi<'static, Async, Master>>;
 pub type GateDriver = SpiDevice<'static, NoopRawMutex, Spi<'static, Async, Master>, Output<'static>>;
+// Shared between the SPI task and the fault watcher. Hold the lock for a whole register access,
+// since a read spans two SPI transactions.
+pub type SharedGateDriver = Mutex<NoopRawMutex, GateDriver>;
 
-use crate::statemachine::*;
+pub static GD_FAULTED: AtomicBool = AtomicBool::new(false);
+
 
 // UCC5870 max SPI frequency: 4 MHz
 // All devices respond to CA = 0x0 or 0xF when configured in independent slave mode
@@ -69,10 +79,10 @@ const DOUTCFG: u8 = 0x1E; // DOUT function setting
 
 
 #[embassy_executor::task]
-pub async fn gate_driver_spi_task(mut gd: [GateDriver; 6]) -> ! {
+pub async fn gate_driver_spi_task(gds: &'static [SharedGateDriver; 6]) -> ! {
     // First configure gate drivers
-    if !configure_gate_drivers(&mut gd).await {
-        panic!("Failed to configure gate drivers");
+    if !configure_gate_drivers(gds).await {
+        error!("Failed to configure gate drivers");
     }
 
     // next, do continuous reads
@@ -80,10 +90,10 @@ pub async fn gate_driver_spi_task(mut gd: [GateDriver; 6]) -> ! {
         // Read phase voltages and transistor temperatures
         // Low side gate drivers (GD2, GD4, GD6) measure the phase voltages
         // All gate drivers measure the transistor temperatures
-        for (num, gd) in gd.iter_mut().enumerate() {
-            let transistor_temp = read_transistor_temperature(gd).await;
+        for (num, gd) in gds.iter().enumerate() {
+            let transistor_temp = read_transistor_temperature(&mut *gd.lock().await).await;
             if num % 2 == 1 {
-                let phase_voltage = read_phase_voltage(gd).await;
+                let phase_voltage = read_phase_voltage(&mut *gd.lock().await).await;
                 info!("GD{}: Phase voltage: {} V, Transistor temperature: {} C", num + 1, phase_voltage, transistor_temp);
             } else {
                 info!("GD{}: Transistor temperature: {} C", num + 1, transistor_temp);
@@ -93,25 +103,36 @@ pub async fn gate_driver_spi_task(mut gd: [GateDriver; 6]) -> ! {
     }
 }
 
+// This task MUST spawn before the state machine and gd_spi_task, otherwise a fault on boot would not be detected
 #[embassy_executor::task]
-pub async fn gd_fault_watcher(mut gds: [GateDriver; 6], mut nflt1: ExtiInput<'static, Async>) -> ! {
+pub async fn gd_fault_watcher(gds: &'static [SharedGateDriver; 6], mut nflt1: ExtiInput<'static, Async>, mut nflt2: ExtiInput<'static, Async>) -> ! {
     loop {
-        nflt1.wait_for_falling_edge().await;
-        // Once the event is registered, the state machine will switch to the faulted state and the FOC implementation will disable the pwm from the stm32
+        select(nflt1.wait_for_low(), nflt2.wait_for_low()).await;
+        // The TIM1 break inputs have already shut off the PWM in hardware. This keeps it off and tells the state machine.
         // The gate drivers can be disabled over SPI, but this will take longer
+        GD_FAULTED.store(true, core::sync::atomic::Ordering::Relaxed);
         EVENT_QUEUE.send(EventframeState::SelfFault).await;
-        for gd in gds.iter_mut() {
-            disable_gate_driver(gd).await;
+        for gd in gds.iter() {
+            disable_gate_driver(&mut *gd.lock().await).await;
         }
 
         // Once gate drives are disabled, read the status registers and figure out which driver failed and why
         let mut statuses = [[0u16; 5]; 6];
-        for (i, gd) in gds.iter_mut().enumerate() {
-            statuses[i] = read_status_registers(gd).await;
+        for (i, gd) in gds.iter().enumerate() {
+            statuses[i] = read_status_registers(&mut *gd.lock().await).await;
             // TODO: parse statuses and log faults over CAN
         }
-        nflt1.wait_for_rising_edge().await;
+        // Wait on the level, since the pins may have gone high during the SPI traffic above
+        while nflt1.is_low() || nflt2.is_low() {
+            nflt1.wait_for_high().await;
+            nflt2.wait_for_high().await;
+        }
+        clear_break();
+        GD_FAULTED.store(false, core::sync::atomic::Ordering::Relaxed);
         EVENT_QUEUE.send(EventframeState::SelfFaultCleared).await;
+        for gd in gds.iter() {
+            enable_gate_driver(&mut *gd.lock().await).await;
+        }
     }
 }
 
@@ -183,7 +204,11 @@ async fn read_status_registers(gd: &mut GateDriver) -> [u16; 5] {
     status
 }
 
-async fn configure_gate_drivers(gd: &mut [GateDriver; 6]) -> bool {
+async fn configure_gate_drivers(gds: &[SharedGateDriver; 6]) -> bool {
+    if GD_FAULTED.load(core::sync::atomic::Ordering::Relaxed) {
+        error!("Gate driver fault detected, cannot configure gate drivers");
+        return false;
+    }
     // CFG1 Register - Table 7-6
     // UVLO Enabled, 3.3V Logic rail
     let uv1_dis:u16 = 0x0;
@@ -350,20 +375,21 @@ async fn configure_gate_drivers(gd: &mut [GateDriver; 6]) -> bool {
     let cfg_init_cmd = GDMsgType::CfgIn as u16;
 
     // Write configuration registers to all gate drivers
-        let mut success = [true; 6];
-    for (i, gd) in gd.iter_mut().enumerate() {
+    let mut success = [true; 6];
+    for (i, gd) in gds.iter().enumerate() {
+        let gd = &mut *gd.lock().await;
         gd.write(&cfg_init_cmd.to_be_bytes()).await.unwrap();
         success[i] &= write_reg(gd, CFG1, cfg1_cmd).await;
-        success[i] |= write_reg(gd, CFG2, cfg2_cmd).await;
-        success[i] |= write_reg(gd, CFG3, cfg3_cmd).await;
-        success[i] |= write_reg(gd, CFG4, cfg4_cmd).await;
-        success[i] |= write_reg(gd, CFG5, cfg5_cmd).await;
-        success[i] |= write_reg(gd, CFG6, cfg6_cmd).await;
-        success[i] |= write_reg(gd, CFG7, cfg7_cmd).await;
-        success[i] |= write_reg(gd, CFG8, cfg8_cmd).await;
-        success[i] |= write_reg(gd, CFG9, cfg9_cmd).await;
-        success[i] |= write_reg(gd, CFG10, cfg10_cmd).await;
-        success[i] |= write_reg(gd, CFG11, cfg11_cmd).await;
+        success[i] &= write_reg(gd, CFG2, cfg2_cmd).await;
+        success[i] &= write_reg(gd, CFG3, cfg3_cmd).await;
+        success[i] &= write_reg(gd, CFG4, cfg4_cmd).await;
+        success[i] &= write_reg(gd, CFG5, cfg5_cmd).await;
+        success[i] &= write_reg(gd, CFG6, cfg6_cmd).await;
+        success[i] &= write_reg(gd, CFG7, cfg7_cmd).await;
+        success[i] &= write_reg(gd, CFG8, cfg8_cmd).await;
+        success[i] &= write_reg(gd, CFG9, cfg9_cmd).await;
+        success[i] &= write_reg(gd, CFG10, cfg10_cmd).await;
+        success[i] &= write_reg(gd, CFG11, cfg11_cmd).await;
         if !success[i] {
             error!("GD{} configuration failed", i + 1);
         }
@@ -372,8 +398,8 @@ async fn configure_gate_drivers(gd: &mut [GateDriver; 6]) -> bool {
     if !success.iter().all(|&ok| ok) {
         return false;
     }
-    for gd in gd.iter_mut() {
-        enable_gate_driver(gd).await;
+    for gd in gds.iter() {
+        enable_gate_driver(&mut *gd.lock().await).await;
     }
     true
 }

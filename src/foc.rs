@@ -1,33 +1,29 @@
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 
-use crate::dfsdm;
-use crate::dfsdm::*;
-use crate::can::CURRENT_CMD;
-use crate::Irqs;
-
 use defmt::*;
 use embassy_stm32::adc::SampleTime;
 use embassy_stm32::adc::{Adc, AdcChannel, AnyAdcChannel};
 use embassy_stm32::peripherals::{ADC1, DMA1_CH1, TIM1};
-use embassy_stm32::{dma, Peri};
+use embassy_stm32::{dma, pac, Peri};
 use embassy_sync::pipe::DynamicReadFuture;
 use embassy_stm32::timer::complementary_pwm::ComplementaryPwm;
 use embassy_time::{Duration, Instant};
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use libm::sqrt;
 use core::cell::Cell;
 use embassy_stm32::timer::Channel;
 
 use libm::{sqrtf, cosf, sinf};
+use crate::gate_driver::GD_FAULTED;
+use crate::dfsdm;
+use crate::dfsdm::*;
+use crate::can::{CURRENT_CMD, LIMIT_CMD, CURRENTS};
+use crate::Irqs;
 
 pub static ARMED: AtomicBool = AtomicBool::new(false);
-const COMMAND_TIMEOUT: Duration = Duration::from_millis(100); //adjust timing as necessary
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(1); //adjust timing as necessary
 
-/// Latest DC bus voltage in volts and when it was measured, from the gate driver SPI task.
-/// The outputs stay off while it is missing, stale or below VDC_MIN.
-pub static VDC: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, Instant)>>> = Mutex::new(Cell::new(None));
-const VDC_TIMEOUT: Duration = Duration::from_millis(10); // placeholder, a few SPI polling periods
-const VDC_MIN: f32 = 10.0; // placeholder
 
 // ADC counts at zero signal. Nominal mid-scale of the 16-bit ADC, assuming the front end
 // biases each signal to VREF+ / 2. Replace with measured values.
@@ -72,15 +68,17 @@ impl Foc<'_> {
         let mut q_accumulator = 0.0_f32;
         let mut d_accumulator = 0.0_f32;
         loop {
+            // Every path through this loop must reach this await, or no other task can run.
             let sample = self.currents.read().await;
+            let limit = LIMIT_CMD.lock(|c| c.get());
             let command = CURRENT_CMD.lock(|c| c.get())
             .filter(|(_,_,at)| at.elapsed() < COMMAND_TIMEOUT);
 
-            let bus = VDC.lock(|v| v.get())
-            .filter(|(v, at)| *v >= VDC_MIN && at.elapsed() < VDC_TIMEOUT);
-
             // Check that the currents actually got sampled
             let Ok([a, b, c, dc]) = sample else {
+                self.pwm.set_master_output_enable(false);
+                q_accumulator = 0.0;
+                d_accumulator = 0.0;
                 continue;
             };
             self.adc.read(
@@ -99,23 +97,30 @@ impl Foc<'_> {
             let [cos, sin, exc, vdc_raw] = readings;
             let vdc = f32::from(vdc_raw)/ADC_FULL_COUNT * VDC_PER_COUNT;
 
-            // Check that the inverter is armed, with a fresh command and bus voltage
-            let (true, Some((iq_ref, id_ref, _)), Some((vdc, _))) = (
-                ARMED.load(Ordering::Acquire), command, bus)
-            else {
+            // Only run when armed and fault free, with a fresh command and bus voltage.
+            // Checked after the awaits above so that the result is current. The break flags are
+            // set by hardware, so they catch a fault before the fault watcher has run.
+            let ready = ARMED.load(Ordering::Acquire)
+                && !GD_FAULTED.load(Ordering::Acquire)
+                && !break_tripped();
+            let (true, Some((iq_ref, id_ref, _)), Some((dcl, ccl, _))) = (ready, command, limit) else {
                 self.pwm.set_master_output_enable(false);
                 // reset PI integrators
                 q_accumulator = 0.0;
                 d_accumulator = 0.0;
-                continue
+                continue;
             };
+
+            // TODO: Implement current limiting
 
             let theta = resolver_angle(sin, cos, exc);
             
-            let [ia_meas, ib_meas, ic_meas] = [a, b, c].map(|x| x as f32 * scale);
+            let [ia_meas, ib_meas, ic_meas, idc_meas] = [a, b, c, dc].map(|x| x as f32 * scale);
             let shift = 2.0 * core::f32::consts::PI / 3.0;
             let [(s0, c0), (s1, c1), (s2, c2)] =
                 [theta, theta - shift, theta + shift].map(libm::sincosf);
+
+            CURRENTS.lock(|c| c.set(Some([ia_meas, ib_meas, ic_meas, idc_meas])));
 
             let id_meas = root2_3 * (ia_meas * c0 + ib_meas * c1 + ic_meas * c2);
             let iq_meas = -root2_3 * (ia_meas * s0 + ib_meas * s1 + ic_meas * s2);
@@ -152,6 +157,22 @@ impl Foc<'_> {
             self.pwm.set_master_output_enable(true);
         }
     }
+}
+
+/// Whether nFLT1 (BKIN) or nFLT2 (BKIN2) has shut off the PWM since the last `clear_break`.
+pub fn break_tripped() -> bool {
+    let sr = pac::TIM1.sr().read();
+    sr.bif(0) || sr.bif(1)
+}
+
+/// Clears the break flags. Has no effect on a break input that is still active.
+pub fn clear_break() {
+    // Writing 0 clears a flag and writing 1 leaves it alone.
+    pac::TIM1.sr().write(|w| {
+        w.0 = !0;
+        w.set_bif(0, false);
+        w.set_bif(1, false);
+    });
 }
 
 /// Electrical angle of the resolver in radians, from -pi to pi, from raw ADC counts.
