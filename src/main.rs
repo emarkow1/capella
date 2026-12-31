@@ -8,6 +8,7 @@ mod statemachine;
 use crate::statemachine::*;
 mod foc;
 mod gate_driver;
+use crate::gate_driver::*;
 
 use core::sync;
 
@@ -239,13 +240,14 @@ async fn main(_spawner: Spawner) {
 
     // Configure Watchdog
     // This should probably be the last thing we do
-    let mut watchdog = IndependentWatchdog::new(p.IWDG1, 20_000_000);
+    let mut watchdog = IndependentWatchdog::new(p.IWDG1, 20_000);
     watchdog.unleash();
     _spawner.spawn(watchdog_task(watchdog).unwrap());
     info!("Independent watchdog configured!");
 
     // State Machine takes over
     _spawner.spawn(state_machine_task().unwrap());
+    _spawner.spawn(gate_driver_spi_task([gate_driver1, gate_driver2, gate_driver3, gate_driver4, gate_driver5, gate_driver6]).unwrap());
     _spawner.spawn(can::can_inbox_task().unwrap());
 
     foc::Foc {pwm, currents, adc, dma, cosine, sine, excitation, vdc_adc}.run().await

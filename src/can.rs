@@ -2,7 +2,7 @@ use can_handler::{ExtFilter, NerCan, StdFilter};
 use cangen::{CanMessage, Msg, ToCanFrame};
 use core::fmt::Debug;
 use defmt::{debug, warn};
-use embassy_stm32::can::{CanRx, CanTx, Frame};
+use embassy_stm32::can::{frame, CanRx, CanTx, Frame};
 use embassy_stm32::{Peri, bind_interrupts, can, peripherals};
 use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
 use embassy_sync::channel::Channel;
@@ -30,6 +30,9 @@ pub static OUTGOING: Channel<ThreadModeRawMutex, Frame, CHANNEL_SIZE> = Channel:
 pub static CURRENT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32, Instant)>>> = Mutex::new(Cell::new(None));
 pub static LIMIT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32)>>> = Mutex::new(Cell::new(None));
 
+pub async fn send_can_message(frame: Frame) {
+    OUTGOING.send(frame).await;
+}
 /// Peripherals the CAN bus is wired to.
 pub struct CanPins {
     pub can: Peri<'static, peripherals::FDCAN2>,
