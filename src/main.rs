@@ -9,6 +9,7 @@ use crate::statemachine::*;
 mod foc;
 mod gate_driver;
 use crate::gate_driver::*;
+use crate::foc::*;
 
 use core::sync;
 
@@ -46,6 +47,9 @@ use embassy_stm32::spi::{Config as SpiConfig, Spi};
 use libm;
 
 use embassy_stm32::exti::{self, ExtiInput};
+use embassy_executor::InterruptExecutor;
+use embassy_stm32::interrupt;
+use embassy_stm32::interrupt::{InterruptExt, Priority};
 
 // A conversion takes 3 * SDFM_OVERSAMPLING + 3 clocks and must fit in one PWM period.
 // Check the clock against the modulator's datasheet.
@@ -66,6 +70,25 @@ bind_interrupts!(struct Irqs {
 
 static SPI_BUS: StaticCell<gate_driver::SpiBus> = StaticCell::new(); //
 static GATE_DRIVERS: StaticCell<[gate_driver::SharedGateDriver; 6]> = StaticCell::new();
+
+static EXECUTOR_FOC: InterruptExecutor = InterruptExecutor::new();
+static EXECUTOR_HIGH: InterruptExecutor = InterruptExecutor::new();
+
+// UART4/UART5 are unused peripherals. Their interrupts are borrowed to run the
+// high-priority executors and are only ever triggered from software.
+#[interrupt]
+unsafe fn UART4() {
+    unsafe {
+        EXECUTOR_FOC.on_interrupt();
+    }
+}
+
+#[interrupt]
+unsafe fn UART5() {
+    unsafe {
+        EXECUTOR_HIGH.on_interrupt();
+    }
+}
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -273,13 +296,29 @@ async fn main(_spawner: Spawner) {
     info!("Independent watchdog configured!");
 
     // State Machine takes over
+    interrupt::UART5.set_priority(Priority::P7);
+    let high_spawner = EXECUTOR_HIGH.start(interrupt::UART5);
+    high_spawner.spawn(state_machine_task().unwrap());
+
     _spawner.spawn(gd_fault_watcher(gate_drivers, nflt1, nflt2).unwrap());
-    _spawner.spawn(state_machine_task().unwrap());
     _spawner.spawn(gate_driver_spi_task(gate_drivers).unwrap());
     _spawner.spawn(can::can_inbox_task().unwrap());
     _spawner.spawn(can::can_telemetry_task().unwrap());
 
-    foc::Foc {pwm, currents, adc, dma, cosine, sine, excitation, vdc_adc}.run().await
+    interrupt::UART4.set_priority(Priority::P6);
+    let foc_spawner = EXECUTOR_FOC.start(interrupt::UART4);
+    foc_spawner.spawn(foc_task(Foc {
+        pwm,
+        currents,
+        adc,
+        dma,
+        cosine,
+        sine,
+        excitation,
+        vdc_adc,
+    }).unwrap());
+
+    core::future::pending::<()>().await;
 }
 
 /// Connects a pin to a TIM1 break input, pulled up because nFLT is open drain.

@@ -197,7 +197,7 @@ fn svpwm(v: [f32; 3], vdc: f32) -> [f32; 3] {
     v.map(|x| (0.5 + (x - mid) / vdc).clamp(0.0, 1.0))
 }
 
-fn get_dc_volts(vdc: u16) -> f32 {
-    let v = f32::from(vdc) - VDC_OFFSET;
-    v 
+#[embassy_executor::task]
+pub async fn foc_task(foc: Foc<'static>) -> ! {
+    foc.run().await
 }
