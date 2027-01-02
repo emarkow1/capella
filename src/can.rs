@@ -13,6 +13,7 @@ use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use crate::statemachine;
 use crate::statemachine::EventframeState;
 use crate::statemachine::EVENT_QUEUE;
+use crate::foc::{DRIVE_DIR};
 
 bind_interrupts!(struct IrqsCan {
     FDCAN2_IT0 => can::IT0InterruptHandler<peripherals::FDCAN2>;
@@ -82,6 +83,12 @@ pub async fn can_inbox_task() -> ! {
                     EVENT_QUEUE.send(EventframeState::CommsUp).await;
                 } else {
                     EVENT_QUEUE.send(EventframeState::CommsDown).await;
+                }
+                // False = forward, True = reverse
+                if m.drive_direction() == 1 {
+                    DRIVE_DIR.store(true, core::sync::atomic::Ordering::Relaxed);
+                } else {
+                    DRIVE_DIR.store(false, core::sync::atomic::Ordering::Relaxed);
                 }
             }
             Some(Msg::ControlCurrent(m)) => {

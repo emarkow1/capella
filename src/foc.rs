@@ -30,6 +30,7 @@ use crate::resolver_pll::ResolverPll;
 pub static ARMED: AtomicBool = AtomicBool::new(false);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1); //adjust timing as necessary
 pub static TIMED_OUT: AtomicBool = AtomicBool::new(false);
+pub static DRIVE_DIR: AtomicBool = AtomicBool::new(false); //false = forward, true = reverse
 
 // ADC counts at zero signal. Nominal mid-scale of the 16-bit ADC, assuming the front end
 // biases each signal to VREF+ / 2. Replace with measured values.
@@ -55,6 +56,16 @@ const NUM_POLE_PAIRS: f32 = 4.0; // DTI F-MOT pole pairs, change if using differ
 
 const ASC_SPEED_THRESHOLD: f32 = 100.0; // Electrical rad/s, above this speed, a command loss will enable the ASC to prevent the motor from surging the DC bus
 
+const LD: f32 = 0.0001; // Henries, DTI F-MOT d-axis inductance, change if using different motor
+const LQ: f32 = 0.0001; // Henries, DTI F-MOT q-axis inductance, change if using different motor
+const FLUX: f32 = 0.01; // Webers, DTI F-MOT flux linkage, change if using different motor
+
+const W_MIN: f32 = 100.0; // Electrical rad/s, below this speed, regen current is limited to IQ_REGEN_MAX
+const W_MAX: f32 = 1000.0; // Electrical rad/s, above this speed, regen current is not limited
+const IQ_REGEN_MAX: f32 = 10.0; // Amps, maximum regen current below W_MIN
+const VDC_MAX: f32 = 800.0; // Volts, maximum DC bus voltage, above this voltage, regen current is limited to CCL
+const VDC_TAPER: f32 = 100.0; // Volts, above VDC_MAX - VDC_TAPER, regen current is linearly tapered to 0 at VDC_MAX
+
 pub struct Foc<'d> {
     pub pwm: ComplementaryPwm<'d, TIM1>,
     pub currents: InverterCurrents<'d>,
@@ -73,7 +84,6 @@ impl Foc<'_> {
         let mut readings = [0u16; 4];
 
         let root2_3: f32 = sqrtf(2.0/3.0);
-        let pi_32 = core::f32::consts::PI;
         
         let scale = self.currents.amps_per_count();
         // PI Constants, placeholders, tune later, maybe allow for changes over CAN/UART
@@ -84,7 +94,7 @@ impl Foc<'_> {
 
         // PI constants for resolver PLL
         let mut resolver_pll = ResolverPll::new(
-            4e3,
+            400.0,
             0.707,
             20e3
         );
@@ -136,7 +146,7 @@ impl Foc<'_> {
             ).await;
 
             let [cos_count, sin_count, exc_count, vdc_raw_count] = readings;
-            let vdc = f32::from(vdc_raw_count)/ADC_FULL_COUNT * VDC_PER_COUNT;
+            let vdc = f32::from(vdc_raw_count) * VDC_PER_COUNT;
 
             if (vdc < 10.0 || vdc > 800.0) && ARMED.load(Ordering::Acquire) {
                 warn!("Bus voltage out of range: {} V", vdc);
@@ -155,8 +165,8 @@ impl Foc<'_> {
             // let theta = resolver_angle(sin, cos, exc);
             
 
-            let mut sin = (f32::from(sin_count) - SIN_OFFSET) / SCALE_16BIT/2.0;
-            let mut cos = (f32::from(cos_count) - COS_OFFSET) / SCALE_16BIT/2.0;
+            let mut sin = (f32::from(sin_count) - SIN_OFFSET) / SCALE_16BIT * 2.0;
+            let mut cos = (f32::from(cos_count) - COS_OFFSET) / SCALE_16BIT * 2.0;
             if f32::from(exc_count) < EXC_OFFSET {
                 sin = -sin;
                 cos = -cos;
@@ -166,7 +176,7 @@ impl Foc<'_> {
             omega = resolver_pll.velocity() * NUM_POLE_PAIRS; // Electrical angular velocity, scaled by number of pole pairs
              
             let [ia_meas, ib_meas, ic_meas, idc_meas] = [a, b, c, dc].map(|x| x as f32 * scale);
-            if idc_meas > OVERCURRENT_THRESHOLD {
+            if (idc_meas.abs() > OVERCURRENT_THRESHOLD) || (ia_meas.abs() > OVERCURRENT_THRESHOLD) || (ib_meas.abs() > OVERCURRENT_THRESHOLD) || (ic_meas.abs() > OVERCURRENT_THRESHOLD) {
                 ARMED.store(false, Ordering::Release);
                 EVENT_QUEUE.send(EventframeState::SelfFault).await;
             }
@@ -182,8 +192,6 @@ impl Foc<'_> {
                 self.pwm.set_master_output_enable(false);
                 if omega.abs() > ASC_SPEED_THRESHOLD {
                     enable_asc(&mut self);
-                } else {
-                    disable_asc(&mut self);
                 }
                 // reset PI integrators
                 q_accumulator = 0.0;
@@ -192,9 +200,24 @@ impl Foc<'_> {
                 EVENT_QUEUE.send(EventframeState::CommsDown).await;
                 continue;
             };
+            disable_asc(&mut self);
             EVENT_QUEUE.send(EventframeState::CommsUp).await;
-            
-            let k = dc_limit_scale(iq_ref * vq_filt + id_ref * vd_filt, vdc, dcl, ccl);
+
+            let dir = DRIVE_DIR.load(Ordering::Acquire);
+            let mut speed_drive = omega / (2.0 * core::f32::consts::PI) * 60.0 / NUM_POLE_PAIRS; // RPM
+            if dir {
+                iq_ref = -iq_ref;
+                speed_drive = -speed_drive;
+            }
+
+            if iq_ref < 0.0 {
+                let speed = ((speed_drive - W_MIN) / (W_MAX - W_MIN)).clamp(0.0, 1.0);
+                iq_ref = iq_ref.max(-IQ_REGEN_MAX) * speed;
+            }
+
+            let ccl_scaled = ccl * ((VDC_MAX - vdc) / VDC_TAPER).clamp(0.0, 1.0);
+
+            let k = dc_limit_scale(iq_ref * vq_filt + id_ref * vd_filt, vdc, dcl, ccl_scaled);
             iq_ref *= k;
             id_ref *= k;
 
@@ -208,9 +231,10 @@ impl Foc<'_> {
             let mut vd = d_kp * d_error + d_int;
             let mut vq = q_kp * q_error + q_int;
 
-            // Todo: Cross coupling decoupling
             // Vd = vd_pi - w*Lq*iq
             // Vq = vq_pi + w*(Ld*id + flux) scale flux linkage accordingly
+            vd -= omega * LQ * iq_meas;
+            vq += omega * (LD * id_meas + FLUX);
 
             // Linear SVPWM limit with this sqrt(2/3) scaling: |Vdq| <= Vdc / sqrt(2)
             let v_max = vdc * core::f32::consts::FRAC_1_SQRT_2;
@@ -298,11 +322,13 @@ fn dc_limit_scale(power: f32, vdc: f32, dcl: f32, ccl: f32) -> f32 {
 /// Turn on the ASC (Active Switching Control) pin.
 pub fn enable_asc(foc: &mut Foc<'_>) {
     foc.asc_en.set_level(Level::High);
+    foc.asc.set_level(Level::High);
 }
 
 /// Turn off the ASC (Active Switching Control) pin.
 pub fn disable_asc(foc: &mut Foc<'_>) {
     foc.asc_en.set_level(Level::Low);
+    foc.asc.set_level(Level::Low);
 }
 
 #[embassy_executor::task]
