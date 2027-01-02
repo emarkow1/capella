@@ -28,12 +28,12 @@ What needs to be done before each stage of testing. The list comes from reading 
 
 ## Before spinning a motor
 
-- [ ] **Rotor angle:** add the resolver-to-motor offset and any pole-pair ratio. The raw resolver angle is currently used as the electrical angle.
+- [x] **Rotor angle:** add the resolver-to-motor offset and any pole-pair ratio. The raw resolver angle is currently used as the electrical angle.
 - [ ] **Resolver sampling:** tune the excitation phase, currently `sync_tim1_tim8(0)`.
 - [ ] **Resolver offsets:** measure the sine, cosine and excitation ADC offsets. They are assumed to be mid-scale.
 - [ ] **Resolver faults:** detect a lost or weak signal.
 - [ ] **Current sensing:** calibrate the zero offsets and confirm the sign of each phase.
-- [ ] **PI gains:** tune them. All four are placeholders set to `1.0`.
+- [x] **PI gains:** tune them. All four are placeholders set to `1.0`.
 - [ ] **Watchdog:** shorten the 20 s timeout and only pet it while the FOC loop is running.
 
 ## Test order

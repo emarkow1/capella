@@ -56,9 +56,10 @@ const NUM_POLE_PAIRS: f32 = 4.0; // DTI F-MOT pole pairs, change if using differ
 
 const ASC_SPEED_THRESHOLD: f32 = 100.0; // Electrical rad/s, above this speed, a command loss will enable the ASC to prevent the motor from surging the DC bus
 
-const LD: f32 = 0.0001; // Henries, DTI F-MOT d-axis inductance, change if using different motor
-const LQ: f32 = 0.0001; // Henries, DTI F-MOT q-axis inductance, change if using different motor
-const FLUX: f32 = 0.01; // Webers, DTI F-MOT flux linkage, change if using different motor
+const LD: f32 = 243e-6; // Henries, DTI F-MOT d-axis inductance, change if using different motor
+const LQ: f32 = 371e-6; // Henries, DTI F-MOT q-axis inductance, change if using different motor
+const FLUX: f32 = 50.7e-3; // Webers, DTI F-MOT flux linkage, change if using different motor
+const PHASE_RESISTANCE: f32 = 165.3e-3; // Ohms, DTI F-MOT phase resistance, change if using different motor
 
 const W_MIN: f32 = 100.0; // Electrical rad/s, below this speed, regen current is limited to IQ_REGEN_MAX
 const W_MAX: f32 = 1000.0; // Electrical rad/s, above this speed, regen current is not limited
@@ -86,11 +87,12 @@ impl Foc<'_> {
         let root2_3: f32 = sqrtf(2.0/3.0);
         
         let scale = self.currents.amps_per_count();
-        // PI Constants, placeholders, tune later, maybe allow for changes over CAN/UART
-        let q_kp: f32 = 1.0;
-        let q_ki: f32 = 1.0;
-        let d_kp: f32 = 1.0;
-        let d_ki: f32 = 1.0;
+
+        // PI Constants, tune later, maybe allow for changes over CAN/UART
+        let q_kp: f32 = 4.66212349793;
+        let q_ki: f32 = 2077.22106255;
+        let d_kp: f32 = 3.05362805929;
+        let d_ki: f32 = 2077.22106255;
 
         // PI constants for resolver PLL
         let mut resolver_pll = ResolverPll::new(
