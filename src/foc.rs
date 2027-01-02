@@ -5,7 +5,9 @@ use core::sync::atomic::Ordering;
 use defmt::*;
 use embassy_stm32::adc::SampleTime;
 use embassy_stm32::adc::{Adc, AdcChannel, AnyAdcChannel};
+use embassy_stm32::gpio::{Output, Level};
 use embassy_stm32::peripherals::{ADC1, DMA1_CH1, TIM1};
+use embassy_stm32::sai::A;
 use embassy_stm32::{dma, pac, Peri};
 use embassy_sync::pipe::DynamicReadFuture;
 use embassy_stm32::timer::complementary_pwm::ComplementaryPwm;
@@ -15,13 +17,15 @@ use libm::sqrt;
 use core::cell::Cell;
 use embassy_stm32::timer::Channel;
 
+
 use libm::{sqrtf, cosf, sinf};
 use crate::gate_driver::GD_FAULTED;
 use crate::dfsdm;
 use crate::dfsdm::*;
-use crate::can::{CURRENT_CMD, LIMIT_CMD, CURRENTS};
+use crate::can::{CURRENT_CMD, LIMIT_CMD, CURRENTS, VDC, MOTOR_INFO};
 use crate::statemachine::{EVENT_QUEUE, EventframeState};
 use crate::Irqs;
+use crate::resolver_pll::ResolverPll;
 
 pub static ARMED: AtomicBool = AtomicBool::new(false);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1); //adjust timing as necessary
@@ -33,14 +37,23 @@ const COS_OFFSET: f32 = 32768.0;
 const SIN_OFFSET: f32 = 32768.0;
 const EXC_OFFSET: f32 = 32768.0;
 
+const SCALE_16BIT: f32 = 65535.0; // 2^16 - 1, for scaling ADC counts to 0-1
+
 // VDC constants
 const VDC_OFFSET: f32 = 0.0;
-const VDC_PER_COUNT: f32 = 201.02; //Todo: maybe fix this once I get around to hardware stuff
+const VDC_PER_COUNT: f32 = 201.02 * 3.3; //Todo: maybe fix this once I get around to hardware stuff
 
 const ADC_FULL_COUNT: f32 = 65535.0;
 
+const V_ALPHA: f32 = 0.05; // LPF constant for viltered voltage commands ~160Hz at 20kHz
+
+const OVERCURRENT_THRESHOLD: f32 = 100.0; // Amps, TODO: tune this to the actual limit of the inverter
 
 const DT: f32 = 50e-6; //for 20kHz, might downgrade to 16 or smth
+
+const NUM_POLE_PAIRS: f32 = 4.0; // DTI F-MOT pole pairs, change if using different motor
+
+const ASC_SPEED_THRESHOLD: f32 = 100.0; // Electrical rad/s, above this speed, a command loss will enable the ASC to prevent the motor from surging the DC bus
 
 pub struct Foc<'d> {
     pub pwm: ComplementaryPwm<'d, TIM1>,
@@ -51,6 +64,8 @@ pub struct Foc<'d> {
     pub sine: AnyAdcChannel<'d, ADC1>,
     pub excitation: AnyAdcChannel<'d, ADC1>,
     pub vdc_adc: AnyAdcChannel<'d, ADC1>,
+    pub asc: Output<'d>,
+    pub asc_en: Output<'d>,
 }
 
 impl Foc<'_> {
@@ -67,8 +82,24 @@ impl Foc<'_> {
         let d_kp: f32 = 1.0;
         let d_ki: f32 = 1.0;
 
+        // PI constants for resolver PLL
+        let mut resolver_pll = ResolverPll::new(
+            4e3,
+            0.707,
+            20e3
+        );
+        let mut theta = 0.0_f32;
+        let mut omega = 0.0_f32;
+
         let mut q_accumulator = 0.0_f32;
         let mut d_accumulator = 0.0_f32;
+
+
+
+        let mut vd_filt = 0.0_f32;
+        let mut vq_filt = 0.0_f32;
+
+        let mut missed_current_reads = 0;
         loop {
             // Every path through this loop must reach this await, or no other task can run.
             let sample = self.currents.read().await;
@@ -78,11 +109,19 @@ impl Foc<'_> {
 
             // Check that the currents actually got sampled
             let Ok([a, b, c, dc]) = sample else {
+                missed_current_reads += 1;
+                if missed_current_reads > 10 {
+                    warn!("Too many missed current reads");
+                    ARMED.store(false, Ordering::Release);
+                    EVENT_QUEUE.send(EventframeState::SelfFault).await;
+                }
                 self.pwm.set_master_output_enable(false);
                 q_accumulator = 0.0;
                 d_accumulator = 0.0;
                 continue;
             };
+            missed_current_reads = 0;
+
             self.adc.read(
                 self.dma.reborrow(),
                 Irqs,
@@ -96,8 +135,14 @@ impl Foc<'_> {
                 &mut readings,
             ).await;
 
-            let [cos, sin, exc, vdc_raw] = readings;
-            let vdc = f32::from(vdc_raw)/ADC_FULL_COUNT * VDC_PER_COUNT;
+            let [cos_count, sin_count, exc_count, vdc_raw_count] = readings;
+            let vdc = f32::from(vdc_raw_count)/ADC_FULL_COUNT * VDC_PER_COUNT;
+
+            if (vdc < 10.0 || vdc > 800.0) && ARMED.load(Ordering::Acquire) {
+                warn!("Bus voltage out of range: {} V", vdc);
+                ARMED.store(false, Ordering::Release);
+                EVENT_QUEUE.send(EventframeState::SelfFault).await;
+            }
 
             // Only run when armed and fault free, with a fresh command and bus voltage.
             // Checked after the awaits above so that the result is current. The break flags are
@@ -106,20 +151,40 @@ impl Foc<'_> {
                 && !GD_FAULTED.load(Ordering::Acquire)
                 && !break_tripped();
 
-
-            // TODO: Implement current limiting
-
-            let theta = resolver_angle(sin, cos, exc);
+            // Update the resolver phase angle using a simple PLL
+            // let theta = resolver_angle(sin, cos, exc);
             
+
+            let mut sin = (f32::from(sin_count) - SIN_OFFSET) / SCALE_16BIT/2.0;
+            let mut cos = (f32::from(cos_count) - COS_OFFSET) / SCALE_16BIT/2.0;
+            if f32::from(exc_count) < EXC_OFFSET {
+                sin = -sin;
+                cos = -cos;
+            }            
+            resolver_pll.update(sin, cos);
+            theta = resolver_pll.angle() * NUM_POLE_PAIRS; // Electrical angle, scaled by number of pole pairs
+            omega = resolver_pll.velocity() * NUM_POLE_PAIRS; // Electrical angular velocity, scaled by number of pole pairs
+             
             let [ia_meas, ib_meas, ic_meas, idc_meas] = [a, b, c, dc].map(|x| x as f32 * scale);
+            if idc_meas > OVERCURRENT_THRESHOLD {
+                ARMED.store(false, Ordering::Release);
+                EVENT_QUEUE.send(EventframeState::SelfFault).await;
+            }
             let shift = 2.0 * core::f32::consts::PI / 3.0;
             let [(s0, c0), (s1, c1), (s2, c2)] =
                 [theta, theta - shift, theta + shift].map(libm::sincosf);
 
+            MOTOR_INFO.lock(|c| c.set(Some((theta, omega, 0.0)))); //ngl i don't care about the duty cycle, it's just there because the dti has it
             CURRENTS.lock(|c| c.set(Some([ia_meas, ib_meas, ic_meas, idc_meas])));
+            VDC.lock(|c| c.set(Some(vdc)));
 
-            let (true, Some((iq_ref, id_ref, _)), Some((dcl, ccl, _))) = (ready, command, limit) else {
+            let (true, Some((mut iq_ref, mut id_ref, _)), Some((dcl, ccl, _))) = (ready, command, limit) else {
                 self.pwm.set_master_output_enable(false);
+                if omega.abs() > ASC_SPEED_THRESHOLD {
+                    enable_asc(&mut self);
+                } else {
+                    disable_asc(&mut self);
+                }
                 // reset PI integrators
                 q_accumulator = 0.0;
                 d_accumulator = 0.0;
@@ -129,6 +194,9 @@ impl Foc<'_> {
             };
             EVENT_QUEUE.send(EventframeState::CommsUp).await;
             
+            let k = dc_limit_scale(iq_ref * vq_filt + id_ref * vd_filt, vdc, dcl, ccl);
+            iq_ref *= k;
+            id_ref *= k;
 
             let id_meas = root2_3 * (ia_meas * c0 + ib_meas * c1 + ic_meas * c2);
             let iq_meas = -root2_3 * (ia_meas * s0 + ib_meas * s1 + ic_meas * s2);
@@ -155,6 +223,10 @@ impl Foc<'_> {
                 d_accumulator = d_int;
                 q_accumulator = q_int;
             }
+
+            vd_filt += V_ALPHA * (vd - vd_filt);
+            vq_filt += V_ALPHA * (vq - vq_filt);
+
 
             let v = [(s0, c0), (s1, c1), (s2, c2)].map(|(s, c)| root2_3 * (vd * c - vq * s));
 
@@ -203,6 +275,34 @@ fn svpwm(v: [f32; 3], vdc: f32) -> [f32; 3] {
     let min = v[0].min(v[1]).min(v[2]);
     let mid = 0.5 * (max + min);
     v.map(|x| (0.5 + (x - mid) / vdc).clamp(0.0, 1.0))
+}
+
+/// Factor (0 to 1) that keeps the DC bus current within the limits
+/// Positive power discharges the bus, negative power charges it.
+/// Limits are positive magnitudes
+fn dc_limit_scale(power: f32, vdc: f32, dcl: f32, ccl: f32) -> f32 {
+    let limit = if power >= 0.0 {
+        dcl
+    } else {
+        ccl
+    };
+    let p_max = limit.max(0.0) * vdc;
+    let p = power.abs();
+    if p > p_max {
+        p_max / p
+    } else {
+        1.0
+    }
+}
+
+/// Turn on the ASC (Active Switching Control) pin.
+pub fn enable_asc(foc: &mut Foc<'_>) {
+    foc.asc_en.set_level(Level::High);
+}
+
+/// Turn off the ASC (Active Switching Control) pin.
+pub fn disable_asc(foc: &mut Foc<'_>) {
+    foc.asc_en.set_level(Level::Low);
 }
 
 #[embassy_executor::task]

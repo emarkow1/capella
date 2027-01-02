@@ -10,6 +10,7 @@ mod foc;
 mod gate_driver;
 use crate::gate_driver::*;
 use crate::foc::*;
+mod resolver_pll;
 
 use core::sync;
 
@@ -189,7 +190,7 @@ async fn main(_spawner: Spawner) {
     // // Phase A: resume
     // pac::TIM1.ccer().modify(|w| w.set_ccne(0, true));
     let pwm_max_duty = pwm.get_max_duty() as u16;
-    pwm.set_dead_time(pwm_max_duty/100); // 1% of max duty cycle, 50us * 1% = 500ns
+    pwm.set_dead_time(pwm_max_duty/50); // 1% of max duty cycle, 50us * 1% = 500ns
     info!("PWM configured!");
 
     // Set up SDFM (DFSDM) phase and DC current sensing
@@ -288,6 +289,10 @@ async fn main(_spawner: Spawner) {
     let nflt1 = ExtiInput::new(p.PE2, p.EXTI2, Pull::Up, Irqs);
     let nflt2 = ExtiInput::new(p.PE3, p.EXTI3, Pull::Up, Irqs);
 
+    // Set up ASC pins
+    let asc = Output::new(p.PE6, Level::Low, Speed::Low);
+    let asc_en = Output::new(p.PE14, Level::Low, Speed::Low);
+
     // Configure Watchdog
     // This should probably be the last thing we do
     let mut watchdog = IndependentWatchdog::new(p.IWDG1, 20_000_000);
@@ -316,6 +321,8 @@ async fn main(_spawner: Spawner) {
         sine,
         excitation,
         vdc_adc,
+        asc,
+        asc_en
     }).unwrap());
 
     core::future::pending::<()>().await;

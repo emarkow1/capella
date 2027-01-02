@@ -11,9 +11,9 @@ use embassy_time::Timer;
 use self::panic;
 use embassy_stm32::peripherals::{PE2, PE3};
 
-use crate::foc::clear_break;
+use crate::{can::VDC, foc::clear_break};
 use crate::statemachine::*;
-use crate::can::send_can_message;
+use crate::can::{send_can_message, PHASE_VOLTAGES, TRANSISTOR_TEMPS};
 use cangen::{GateDriverFaults1, ToCanFrame};
 use embassy_futures::select::select;
 
@@ -179,6 +179,8 @@ fn decode_faults(status: &[u16; 5], map: &[(usize, u32, u32)]) -> u32 {
 #[embassy_executor::task]
 pub async fn gate_driver_spi_task(gds: &'static [SharedGateDriver; 6]) -> ! {
     // The fault watcher configures the gate drivers, so this task only does continuous reads
+    let mut transistor_temps = [0.0; 6];
+    let mut phase_voltages = [0.0; 3];
     loop {
         // Read phase voltages and transistor temperatures
         // Low side gate drivers (GD2, GD4, GD6) measure the phase voltages
@@ -188,10 +190,15 @@ pub async fn gate_driver_spi_task(gds: &'static [SharedGateDriver; 6]) -> ! {
             if num % 2 == 1 {
                 let phase_voltage = read_phase_voltage(&mut *gd.lock().await).await;
                 info!("GD{}: Phase voltage: {} V, Transistor temperature: {} C", num + 1, phase_voltage, transistor_temp);
+                phase_voltages[num / 2] = phase_voltage;
             } else {
                 info!("GD{}: Transistor temperature: {} C", num + 1, transistor_temp);
             }
-        }
+            transistor_temps[num] = transistor_temp;
+
+            PHASE_VOLTAGES.lock(|c| c.set(Some(phase_voltages)));
+            TRANSISTOR_TEMPS.lock(|c| c.set(Some(transistor_temps)));
+        }   
         Timer::after_millis(100).await; // adjust timing as necessary
     }
 }
@@ -490,7 +497,7 @@ async fn configure_gate_drivers(gds: &[SharedGateDriver; 6]) -> bool {
     let spare: u16 = 0x1; // No effect on driver functionality.
     let sc_fault_p: u16 = 0x0; // Report SC fault to nfLT1
     let oc_fault_p: u16 = 0x0; // Report OC fault to nFLT1
-    let gm_fault_p: u16 = 0x0; // Report gate voltage monitor fault to nFLT1 (covers bits 12-11)
+    let gm_fault_p: u16 = 0x1; // Report gate voltage monitor fault to nFLT1 (covers bits 12-11)
     let uvlo23_fault_p: u16 = 0x0; // Report VCC2 and VEE2 UVLO faults to nFLT1
     let ovlo23_fault_p: u16 = 0x0; // Report VCC2 and VEE2 OVLO faults to nFLT1
     let ps_tsd_fault_p: u16 = 0x1; // Report power switch thermal shutdown fault to nFLT1

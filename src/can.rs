@@ -30,7 +30,10 @@ pub static OUTGOING: Channel<ThreadModeRawMutex, Frame, CHANNEL_SIZE> = Channel:
 pub static CURRENTS: Mutex<CriticalSectionRawMutex, Cell<Option<[f32; 4]>>> = Mutex::new(Cell::new(None));
 pub static CURRENT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32, Instant)>>> = Mutex::new(Cell::new(None));
 pub static LIMIT_CMD: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32, Instant)>>> = Mutex::new(Cell::new(None));
-pub static VOLTAGES: Mutex<CriticalSectionRawMutex, Cell<Option<[f32; 4]>>> = Mutex::new(Cell::new(None));
+pub static PHASE_VOLTAGES: Mutex<CriticalSectionRawMutex, Cell<Option<[f32; 3]>>> = Mutex::new(Cell::new(None));
+pub static VDC: Mutex<CriticalSectionRawMutex, Cell<Option<f32>>> = Mutex::new(Cell::new(None));
+pub static TRANSISTOR_TEMPS: Mutex<CriticalSectionRawMutex, Cell<Option<[f32; 6]>>> = Mutex::new(Cell::new(None));
+pub static MOTOR_INFO: Mutex<CriticalSectionRawMutex, Cell<Option<(f32, f32, f32)>>> = Mutex::new(Cell::new(None));
 
 pub async fn send_can_message(frame: Frame) {
     OUTGOING.send(frame).await;
@@ -77,6 +80,8 @@ pub async fn can_inbox_task() -> ! {
             Some(Msg::DriveEnable(m)) => {
                 if m.drive_enable() == 1 {
                     EVENT_QUEUE.send(EventframeState::CommsUp).await;
+                } else {
+                    EVENT_QUEUE.send(EventframeState::CommsDown).await;
                 }
             }
             Some(Msg::ControlCurrent(m)) => {
@@ -116,13 +121,40 @@ pub async fn can_telemetry_task() -> ! {
                 .with_dc_current(idc);
             send_can_message(msg.to_can_frame()).await;
         }
-        let voltages = VOLTAGES.lock(|c| c.get());
-        if let Some([va, vb, vc, vdc]) = voltages {
+        let phase_voltages = PHASE_VOLTAGES.lock(|c| c.get());
+        let vdc = VDC.lock(|c| c.get());
+        if let (Some([va, vb, vc]), Some(vdc)) = (phase_voltages, vdc) {
             let msg = cangen::VoltageInfo::new()
                 .with_phase_a_voltage(va)
                 .with_phase_b_voltage(vb)
                 .with_phase_c_voltage(vc)
                 .with_dc_voltage(vdc);
+            send_can_message(msg.to_can_frame()).await;
+        }
+        let transistor_temps = TRANSISTOR_TEMPS.lock(|c| c.get());
+        if let Some([t1, t2, t3, t4, t5, t6]) = transistor_temps {
+            let msg_a = cangen::SicATemperatures::new()
+                .with_sic_a_low_temp(t1)
+                .with_sic_a_high_temp(t2);
+            let msg_b = cangen::SicBTemperatures::new()
+                .with_sic_b_low_temp(t3)
+                .with_sic_b_high_temp(t4);
+            let msg_c = cangen::SicCTemperatures::new()
+                .with_sic_c_low_temp(t5)
+                .with_sic_c_high_temp(t6);
+            send_can_message(msg_a.to_can_frame()).await;
+            send_can_message(msg_b.to_can_frame()).await;
+            send_can_message(msg_c.to_can_frame()).await;
+
+        }
+        let motor_info = MOTOR_INFO.lock(|c| c.get());
+        if let Some((mut theta, omega, duty_cycle)) = motor_info {
+            theta = (theta * 180.0 / core::f32::consts::PI) % 360.0; // convert to degrees
+            let rpm = omega * 60.0 / (2.0 * core::f32::consts::PI);
+            let msg = cangen::RpmDutyInfo::new()
+                .with_electrical_angle(theta)
+                .with_ERPM(rpm as i16)
+                .with_duty_cycle(duty_cycle);
             send_can_message(msg.to_can_frame()).await;
         }
     }
