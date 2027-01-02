@@ -11,6 +11,8 @@ mod gate_driver;
 use crate::gate_driver::*;
 use crate::foc::*;
 mod resolver_pll;
+mod ethernet;
+use crate::ethernet::*;
 
 use core::sync;
 
@@ -35,7 +37,7 @@ use embassy_stm32::timer::low_level::{CountingMode};
 use embassy_time::Timer;
 use fmt::{info, unwrap, warn};
 
-use embassy_stm32::adc::{Adc, AdcChannel as _, AnyAdcChannel, SampleTime};
+use embassy_stm32::adc::{self, Adc, AdcChannel as _, BorrowedAdcChannel};
 use embassy_stm32::timer::Channel;
 
 use embassy_sync::blocking_mutex::{raw::NoopRawMutex, NoopMutex};
@@ -101,30 +103,30 @@ async fn main(_spawner: Spawner) {
             mode: HseMode::Oscillator,
         });
         config.rcc.pll1 = Some(Pll {
-            source: PllSource::HSE,
-            prediv: PllPreDiv::DIV5,
-            mul: PllMul::MUL160,
-            divp: Some(PllDiv::DIV2),
-            divq: Some(PllDiv::DIV4),
-            divr: Some(PllDiv::DIV8),
+            source: PllSource::Hse,
+            prediv: PllPreDiv::Div5,
+            mul: PllMul::Mul160,
+            divp: Some(PllDiv::Div2),
+            divq: Some(PllDiv::Div4),
+            divr: Some(PllDiv::Div8),
         });
         config.rcc.pll2 = Some(Pll {
-            source: PllSource::HSE,
-            prediv: PllPreDiv::DIV5,
-            mul: PllMul::MUL80,
-            divp: Some(PllDiv::DIV4),
-            divq: Some(PllDiv::DIV4),
-            divr: Some(PllDiv::DIV2),
+            source: PllSource::Hse,
+            prediv: PllPreDiv::Div5,
+            mul: PllMul::Mul80,
+            divp: Some(PllDiv::Div4),
+            divq: Some(PllDiv::Div4),
+            divr: Some(PllDiv::Div2),
         });
 
-        config.rcc.sys = Sysclk::PLL1_P; // 400 Mhz
-        config.rcc.ahb_pre = AHBPrescaler::DIV2; // 200 Mhz
-        config.rcc.apb1_pre = APBPrescaler::DIV2; // 100 Mhz
-        config.rcc.apb2_pre = APBPrescaler::DIV2; // 100 Mhz
-        config.rcc.apb3_pre = APBPrescaler::DIV2; // 100 Mhz
-        config.rcc.apb4_pre = APBPrescaler::DIV2; // 100 Mhz
+        config.rcc.sys = Sysclk::Pll1P; // 400 Mhz
+        config.rcc.ahb_pre = AHBPrescaler::Div2; // 200 Mhz
+        config.rcc.apb1_pre = APBPrescaler::Div2; // 100 Mhz
+        config.rcc.apb2_pre = APBPrescaler::Div2; // 100 Mhz
+        config.rcc.apb3_pre = APBPrescaler::Div2; // 100 Mhz
+        config.rcc.apb4_pre = APBPrescaler::Div2; // 100 Mhz
         config.rcc.voltage_scale = VoltageScale::Scale1;
-        config.rcc.mux.adcsel = mux::Adcsel::PLL2_P;
+        config.rcc.mux.adcsel = mux::Adcsel::Pll2P;
     }
     let p = embassy_stm32::init(config);
 
@@ -151,9 +153,9 @@ async fn main(_spawner: Spawner) {
         }
     });
     // Keep driving the pins at their idle level when MOE = 0, instead of releasing them.
-    pwm.set_off_state_selection_idle(Ossi::IDLE_LEVEL);
+    pwm.set_off_state_selection_idle(Ossi::IdleLevel);
     // Break input 2 requires both OSSI and OSSR to be set.
-    pwm.set_off_state_selection_run(Ossr::IDLE_LEVEL);
+    pwm.set_off_state_selection_run(Ossr::IdleLevel);
 
     // The HAL's new() already set MOE, so turn the outputs off before enabling channels.
     pwm.set_master_output_enable(false);
@@ -166,10 +168,10 @@ async fn main(_spawner: Spawner) {
     // Dropping these would disconnect the pins, so they must live as long as main.
     let _nflt1_break = break_pin::<BkIn1>(p.PE15);
     let _nflt2_break = break_pin::<BkIn2>(p.PA12);
-    pwm.set_break_polarity(BreakInputPolarity::ACTIVE_LOW);
-    pwm.set_break2_polarity(BreakInputPolarity::ACTIVE_LOW);
-    pwm.set_break_filter(FilterValue::FCK_INT_N8); // 8 timer clocks, 40 ns at 200 MHz
-    pwm.set_break2_filter(FilterValue::FCK_INT_N8);
+    pwm.set_break_polarity(BreakInputPolarity::ActiveLow);
+    pwm.set_break2_polarity(BreakInputPolarity::ActiveLow);
+    pwm.set_break_filter(FilterValue::FckIntN8); // 8 timer clocks, 40 ns at 200 MHz
+    pwm.set_break2_filter(FilterValue::FckIntN8);
     pwm.set_break_input_pin_enable(true);
     pwm.set_break2_input_pin_enable(true);
     pwm.set_automatic_output_enable(false); // only software may turn the PWM back on
@@ -182,7 +184,7 @@ async fn main(_spawner: Spawner) {
     // pwm.set_master_output_enable(true);  // resume PWM
 
     // For just one phase
-    // pwm.set_off_state_selection_run(Ossr::IDLE_LEVEL); // once, at setup
+    // pwm.set_off_state_selection_run(Ossr::IdleLevel); // once, at setup
     // // Phase A: both low
     // pwm.set_duty(Channel::Ch1, 0);
     // pac::TIM1.ccer().modify(|w| w.set_ccne(0, false));
@@ -208,14 +210,18 @@ async fn main(_spawner: Spawner) {
     info!("DFSDM pins configured!");
 
     // Set up resolver excitation and reading
-    let adc = Adc::new(p.ADC1);
+    // PLL2_P is 100 MHz. Divide by 2 explicitly (the ADC halves it again, to 25 MHz): the default,
+    // `Clock::Auto`, would run the ADC at 50 MHz and halve the sampling time.
+    let mut adc_config = adc::Config::default();
+    adc_config.clock = adc::Clock::Async(adc::Prescaler::Div2);
+    let adc = Adc::new_blocking(p.ADC1, adc_config); // "blocking" only means no ADC interrupt; reads use DMA
 
     let dma = p.DMA1_CH1;
     // let mut vrefint = adc.enable_vrefint().degrade_adc();
-    let cosine: AnyAdcChannel<peripherals::ADC1> = p.PA6.degrade_adc();
-    let sine: AnyAdcChannel<peripherals::ADC1> = p.PB1.degrade_adc();
-    let excitation: AnyAdcChannel<peripherals::ADC1> = p.PB0.degrade_adc();
-    let vdc_adc: AnyAdcChannel<peripherals::ADC1>= p.PC0.degrade_adc();
+    let cosine: BorrowedAdcChannel<peripherals::ADC1> = p.PA6.degrade_adc();
+    let sine: BorrowedAdcChannel<peripherals::ADC1> = p.PB1.degrade_adc();
+    let excitation: BorrowedAdcChannel<peripherals::ADC1> = p.PB0.degrade_adc();
+    let vdc_adc: BorrowedAdcChannel<peripherals::ADC1>= p.PC0.degrade_adc();
 
     let resolver_pwm = PwmPin::new(p.PC6, OutputType::PushPull);
     let mut tim8 = SimplePwm::new(
@@ -239,7 +245,7 @@ async fn main(_spawner: Spawner) {
     // measurement is centred on the counter reaching 0.
     let lead = currents.trigger_lead(rcc::frequency::<peripherals::TIM1>());
     pwm.set_duty(Channel::Ch4, lead);
-    pwm.set_mms2(pac::timer::vals::Mms2::COMPARE_OC4);
+    pwm.set_mms2(pac::timer::vals::Mms2::CompareOc4);
     sync_tim1_tim8(0);
     info!("Excitation timer configured and synchronized!");
 
@@ -292,6 +298,24 @@ async fn main(_spawner: Spawner) {
     // Set up ASC pins
     let asc = Output::new(p.PE6, Level::Low, Speed::Low);
     let asc_en = Output::new(p.PE14, Level::Low, Speed::Low);
+
+    // Set up ethernet
+    let eth_resources = ethernet::EthernetResources {
+        rng: p.RNG,
+        eth: p.ETH,
+        ref_clk: p.PA1,
+        crs: p.PA7,
+        rx_d0: p.PC4,
+        rx_d1: p.PC5,
+        tx_d0: p.PB12,
+        tx_d1: p.PB13,
+        tx_en: p.PB11,
+        sma: p.ETH_SMA,
+        mdio: p.PA2,
+        mdc: p.PC1,
+        phy_reset: p.PC3,
+    };
+    _spawner.spawn(ethernet_task(_spawner, eth_resources).unwrap());
 
     // Configure Watchdog
     // This should probably be the last thing we do
@@ -355,9 +379,9 @@ fn sync_tim1_tim8(tim8_phase: u16) {
     tim8.cnt().write(|w| w.set_cnt(tim8_phase));
 
     // TIM1 outputs its enable bit on TRGO; TIM8 starts on it (ITR0 = TIM1)
-    tim1.cr2().modify(|w| w.set_mms(Mms::ENABLE));
-    tim8.smcr().modify(|w| w.set_ts(Ts::ITR0));
-    tim8.smcr().modify(|w| w.set_sms(Sms::TRIGGER_MODE));
+    tim1.cr2().modify(|w| w.set_mms(Mms::Enable));
+    tim8.smcr().modify(|w| w.set_ts(Ts::Itr0));
+    tim8.smcr().modify(|w| w.set_sms(Sms::TriggerMode));
 
     tim1.cr1().modify(|w| w.set_cen(true));
 }

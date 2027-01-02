@@ -16,7 +16,7 @@
 "15","PC0","I/O","ADC1_INP10",""
 "16","PC1","I/O","ETH_MDC",""
 "17","PC2_C","Output","GPIO_Output","DEBUG"
-"18","PC3_C","I/O","",""
+"18","PC3_C","Output","GPIO_Output","PHY_RESETn"
 "19","VSSA","Power","",""
 "20","VREF+","MonoIO","",""
 "21","VDDA","Power","",""

@@ -286,7 +286,7 @@ fn enable_clock() {
     cortex_m::interrupt::free(|_| {
         pac::RCC
             .d2ccip1r()
-            .modify(|w| w.set_dfsdm1sel(pac::rcc::vals::Dfsdmsel::PCLK2));
+            .modify(|w| w.set_dfsdm1sel(pac::rcc::vals::Dfsdmsel::Pclk2));
         pac::RCC.apb2enr().modify(|w| w.set_dfsdm1en(true));
         // Reading back ensures the clock is running before the first access.
         pac::RCC.apb2enr().read();

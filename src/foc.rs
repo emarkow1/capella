@@ -4,7 +4,8 @@ use core::sync::atomic::Ordering;
 
 use defmt::*;
 use embassy_stm32::adc::SampleTime;
-use embassy_stm32::adc::{Adc, AdcChannel, AnyAdcChannel};
+use embassy_stm32::adc::{Adc, AdcChannel, BorrowedAdcChannel};
+use embassy_stm32::mode::Blocking;
 use embassy_stm32::gpio::{Output, Level};
 use embassy_stm32::peripherals::{ADC1, DMA1_CH1, TIM1};
 use embassy_stm32::sai::A;
@@ -70,12 +71,12 @@ const VDC_TAPER: f32 = 100.0; // Volts, above VDC_MAX - VDC_TAPER, regen current
 pub struct Foc<'d> {
     pub pwm: ComplementaryPwm<'d, TIM1>,
     pub currents: InverterCurrents<'d>,
-    pub adc: Adc<'d, ADC1>,
+    pub adc: Adc<'d, ADC1, Blocking>,
     pub dma: Peri<'d, DMA1_CH1>,
-    pub cosine: AnyAdcChannel<'d, ADC1>,
-    pub sine: AnyAdcChannel<'d, ADC1>,
-    pub excitation: AnyAdcChannel<'d, ADC1>,
-    pub vdc_adc: AnyAdcChannel<'d, ADC1>,
+    pub cosine: BorrowedAdcChannel<'d, ADC1>,
+    pub sine: BorrowedAdcChannel<'d, ADC1>,
+    pub excitation: BorrowedAdcChannel<'d, ADC1>,
+    pub vdc_adc: BorrowedAdcChannel<'d, ADC1>,
     pub asc: Output<'d>,
     pub asc_en: Output<'d>,
 }
@@ -134,16 +135,17 @@ impl Foc<'_> {
             };
             missed_current_reads = 0;
 
-            self.adc.read(
+            self.adc.read_sequence(
                 self.dma.reborrow(),
                 Irqs,
                 [
-                    (&mut self.cosine,      SampleTime::CYCLES32_5),
-                    (&mut self.sine,        SampleTime::CYCLES32_5),
-                    (&mut self.excitation,  SampleTime::CYCLES32_5),
-                    (&mut self.vdc_adc,     SampleTime::CYCLES32_5),
+                    (self.cosine.reborrow_adc(),      SampleTime::Cycles325),
+                    (self.sine.reborrow_adc(),        SampleTime::Cycles325),
+                    (self.excitation.reborrow_adc(),  SampleTime::Cycles325),
+                    (self.vdc_adc.reborrow_adc(),     SampleTime::Cycles325),
 
                 ].into_iter(),
+                None, // software trigger
                 &mut readings,
             ).await;
 

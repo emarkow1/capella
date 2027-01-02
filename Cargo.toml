@@ -14,16 +14,32 @@ embassy-futures = "0.1.2"
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
 embassy-stm32 = { version = "0.6.0", features = ["memory-x", "stm32h723ve", "time-driver-any", "exti", "unstable-pac"] }
 embassy-sync = "0.8.0"
-embassy-time = { version = "0.5.2", features = ["tick-hz-32_768"] }
+embassy-time = { version = "0.5.1", features = ["tick-hz-32_768"] }
 panic-halt = "1.0.0"
 panic-probe = { version = "1.0.0", features = ["print-defmt"], optional = true }
 libm = "0.2.16"
 
 can-handler = { git = "https://github.com/Northeastern-Electric-Racing/firmware-rs.git", branch = "develop", default-features = false }
 cangen = { git = "https://github.com/Northeastern-Electric-Racing/firmware-rs.git", branch = "capella-testing" } 
+nereth = { git = "https://github.com/Northeastern-Electric-Racing/firmware-rs.git", branch = "capella-testing" }
+
+embassy-net = { version = "0.9.1" }
+rust-mqtt = { version = "0.5",default-features = false, features = ["defmt", "bump", "v5"]}
+embassy-ptp-driver = "0.1.0"
+
 embassy-embedded-hal = "0.6.0"
 static_cell = "2.1.1"
 embedded-hal-async = "1.0.0"
+
+# Cargo ignores [patch] sections in dependencies, so this must mirror the embassy
+# patches in firmware-rs's workspace Cargo.toml (needed by nereth). Keep the revs in sync.
+[patch.crates-io]
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", rev = "8935e71155895245a52f888a3d43b83d8ccdd973" }
+embassy-stm32 = { git = "https://github.com/embassy-rs/embassy", rev = "8935e71155895245a52f888a3d43b83d8ccdd973" }
+embassy-net = { git = "https://github.com/embassy-rs/embassy", rev = "8935e71155895245a52f888a3d43b83d8ccdd973" }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy", rev = "8935e71155895245a52f888a3d43b83d8ccdd973" }
+embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "8935e71155895245a52f888a3d43b83d8ccdd973" }
+embassy-ptp-driver = { git = "https://github.com/embassy-rs/embassy", rev = "8935e71155895245a52f888a3d43b83d8ccdd973" }
 
 [[bin]]
 name = "capella"
