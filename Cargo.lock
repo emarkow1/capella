@@ -112,7 +112,7 @@ dependencies = [
 [[package]]
 name = "cangen"
 version = "0.1.0"
-source = "git+https://github.com/Northeastern-Electric-Racing/firmware-rs.git?branch=capella-testing#77d157657f74a5e300ffef827b77321afb561cc6"
+source = "git+https://github.com/Northeastern-Electric-Racing/firmware-rs.git?branch=capella-testing#f259429a7b6f6746b572c101ec2e91c3aa20c219"
 dependencies = [
  "bitfield-struct",
  "cangen-macro",
@@ -123,7 +123,7 @@ dependencies = [
 [[package]]
 name = "cangen-macro"
 version = "0.1.0"
-source = "git+https://github.com/Northeastern-Electric-Racing/firmware-rs.git?branch=capella-testing#77d157657f74a5e300ffef827b77321afb561cc6"
+source = "git+https://github.com/Northeastern-Electric-Racing/firmware-rs.git?branch=capella-testing#f259429a7b6f6746b572c101ec2e91c3aa20c219"
 dependencies = [
  "definition-rs",
  "heck",
@@ -272,7 +272,7 @@ dependencies = [
 [[package]]
 name = "definition-rs"
 version = "0.1.0"
-source = "git+https://github.com/Northeastern-Electric-Racing/firmware-rs.git?branch=capella-testing#77d157657f74a5e300ffef827b77321afb561cc6"
+source = "git+https://github.com/Northeastern-Electric-Racing/firmware-rs.git?branch=capella-testing#f259429a7b6f6746b572c101ec2e91c3aa20c219"
 dependencies = [
  "proc-macro2",
  "quote",

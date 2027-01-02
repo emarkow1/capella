@@ -14,7 +14,7 @@ use embassy_stm32::peripherals::{PE2, PE3};
 use crate::{can::VDC, foc::clear_break};
 use crate::statemachine::*;
 use crate::can::{send_can_message, PHASE_VOLTAGES, TRANSISTOR_TEMPS};
-use cangen::{GateDriverFaults1, ToCanFrame};
+use cangen::{GateDriverFaultsOne, ToCanFrame};
 use embassy_futures::select::select;
 
 pub type SpiBus = Mutex<NoopRawMutex, Spi<'static, Async, Master>>;
@@ -299,7 +299,7 @@ async fn report_faults(index: usize, faults1: u32, faults2: u32) {
     let gd_fault1 = id | faults1;
     let gd_fault2 = id | faults2;
     error!("GD{}: gd_fault1 = {:#010x}, gd_fault2 = {:#010x}", index + 1, gd_fault1, gd_fault2);
-    let msg = GateDriverFaults1::new()
+    let msg = GateDriverFaultsOne::new()
         .with_gd_fault1(gd_fault1)
         .with_gd_fault2(gd_fault2);
     send_can_message(msg.to_can_frame()).await;
